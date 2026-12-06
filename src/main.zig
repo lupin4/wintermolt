@@ -1732,6 +1732,9 @@ fn spawnSubagent(
     }
 
     child_agent.startConversation();
+    // The child's calls count toward the parent's conversation and session.
+    child_agent.usage_conversation_id = mgr.parent.conversation_id;
+    child_agent.setSessionKey(mgr.parent.session_key) catch {};
 
     // Capture output
     var output_buf: ArrayList(u8) = .empty;

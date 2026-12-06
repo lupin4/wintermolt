@@ -112,6 +112,20 @@ pub const StopReason = enum {
 // Response types (parsed from SSE stream)
 // ---------------------------------------------------------------------------
 
+/// The /think setting. Unset (null where it is held) means the backend's default.
+pub const ThinkLevel = enum {
+    off,
+    low,
+    medium,
+    high,
+    xhigh,
+    max,
+
+    pub fn parse(s: []const u8) ?ThinkLevel {
+        return std.meta.stringToEnum(ThinkLevel, s);
+    }
+};
+
 /// Token counts a backend reported for one call.
 pub const Usage = struct {
     input: u64 = 0, // billed as input; cache reads and writes are not in it

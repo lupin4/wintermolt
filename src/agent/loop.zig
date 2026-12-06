@@ -37,6 +37,8 @@ const camera_tool = @import("../tools/camera.zig");
 const workspace = @import("workspace.zig");
 const skill_md = @import("skill_md.zig");
 const control = @import("control.zig");
+const usage = @import("usage.zig");
+const prices = @import("../api/prices.zig");
 
 // Output leak guard (redact.zig): per-reply redactor + inner callback at module
 // scope (TextCallback carries no userdata). Replies are sequential per process.
@@ -100,6 +102,18 @@ pub const AgentLoop = struct {
     /// The tools this conversation has been offered (tools.StickySet); it
     /// only grows, so the prompt cache survives from turn to turn.
     sticky_tools: tools.StickySet = .{},
+
+    /// /think for this session; null leaves each backend to its default.
+    think: ?protocol.ThinkLevel = null,
+    /// The usage table's session key (sessionKey); owned.
+    session_key_owned: ?[]u8 = null,
+    /// A subagent's parent conversation (borrowed); rows use it in place of
+    /// conversation_id.
+    usage_conversation_id: ?[]const u8 = null,
+    session_totals: usage.Totals = .{},
+    last_call: usage.LastCall = .{},
+    /// Where chat's reader thread reads /status and /context (chat only).
+    usage_board: ?*usage.Board = null,
 
     /// A voice conversation pauses between turns, so keep a local model loaded
     /// 30 minutes rather than Ollama's 5 (unless WINTERMOLT_OLLAMA_KEEP_ALIVE
@@ -239,6 +253,33 @@ pub const AgentLoop = struct {
         }
         if (self.scheduler) |*s| s.deinit();
         if (self.storage) |*s| s.deinit();
+        if (self.session_key_owned) |k| self.alloc.free(k);
+    }
+
+    /// The chat session key, or "repl" for the terminal.
+    pub fn sessionKey(self: *const AgentLoop) []const u8 {
+        return self.session_key_owned orelse "repl";
+    }
+
+    pub fn setSessionKey(self: *AgentLoop, key: []const u8) !void {
+        const owned = try self.alloc.dupe(u8, key);
+        if (self.session_key_owned) |old| self.alloc.free(old);
+        self.session_key_owned = owned;
+    }
+
+    /// What /status and /context show for this agent.
+    pub fn snapshot(self: *const AgentLoop) usage.Snapshot {
+        var s: usage.Snapshot = .{ .think = self.think, .totals = self.session_totals, .last = self.last_call };
+        const info = self.getBackendInfo();
+        s.setStrings(info.name, info.model, self.usage_conversation_id orelse self.conversation_id);
+        return s;
+    }
+
+    /// A new conversation starts its counts from zero.
+    fn resetUsage(self: *AgentLoop) void {
+        self.session_totals = .{};
+        self.last_call = .{};
+        if (self.usage_board) |b| b.publish(self.sessionKey(), self.snapshot());
     }
 
     /// Re-bind the tools module's global pointers to this agent's state.
@@ -294,6 +335,7 @@ pub const AgentLoop = struct {
         self.sticky_tools.clear();
         self.conversation_id = try s.alloc.dupe(u8, conv_id);
         self.message_sequence = @intCast(saved[saved.len - 1].sequence_num + 1);
+        self.resetUsage();
     }
 
     /// Archive current conversation and reset history.
@@ -303,6 +345,7 @@ pub const AgentLoop = struct {
         self.sticky_tools.clear();
         self.startConversation();
         self.message_sequence = 0;
+        self.resetUsage();
     }
 
     /// Process a user input message through the agentic loop.
@@ -355,6 +398,11 @@ pub const AgentLoop = struct {
             const subagent_mod = @import("subagent.zig");
             const mgr: *subagent_mod.SubagentManager = @ptrCast(@alignCast(mgr_opaque));
             tools.setSubagentManager(mgr, self.depth);
+            mgr.parent = .{
+                .conversation_id = self.usage_conversation_id orelse self.conversation_id,
+                .session_key = self.sessionKey(),
+                .think = self.think,
+            };
         }
         defer tools.setSubagentManager(null, 0);
 
@@ -575,8 +623,69 @@ pub const AgentLoop = struct {
         return client.sendMessage(system_prompt, messages, tool_defs, cb);
     }
 
-    /// Send a message via the active backend (Claude, Ollama, or OpenAI-compatible).
+    /// Send a message via the active backend (Claude, Ollama, or
+    /// OpenAI-compatible), and record the call (recordUsage).
     pub fn sendToBackend(
+        self: *AgentLoop,
+        system_prompt: []const u8,
+        messages: []const protocol.Message,
+        text_cb: ?sse.TextCallback,
+        tool_defs: []const protocol.ToolDefinition,
+    ) !protocol.Response {
+        const resp = try self.sendToBackendRaw(system_prompt, messages, text_cb, tool_defs);
+        self.recordUsage(&resp, system_prompt, tool_defs);
+        return resp;
+    }
+
+    /// One usage row for the call just made, the session's totals, and /context's
+    /// numbers. The row names the backend that answered, a fallback included.
+    /// Without reported counts it estimates at 3 characters a token.
+    fn recordUsage(self: *AgentLoop, resp: *const protocol.Response, system_prompt: []const u8, tool_defs: []const protocol.ToolDefinition) void {
+        const info = self.getBackendInfo();
+        const backend = if (resp.backend.len > 0) resp.backend else info.name;
+        const model = if (resp.model.len > 0) resp.model else info.model;
+
+        var tool_chars: usize = 0;
+        for (tool_defs) |t| tool_chars += t.name.len + t.description.len + t.input_schema_json.len;
+
+        var u = resp.usage;
+        if (!u.reported) {
+            u.input = system_prompt.len / 3 + tool_defs.len * 200 / 3 + self.history.approx_tokens;
+            var out_chars: usize = 0;
+            for (resp.content.items) |b| switch (b) {
+                .text => |t| out_chars += t.len,
+                .tool_use => |tu| out_chars += tu.input_json.len,
+                else => {},
+            };
+            u.output = out_chars / 3;
+        }
+
+        const row = usage.makeRow(fsio.timestamp(), self.usage_conversation_id orelse self.conversation_id, self.sessionKey(), backend, model, u);
+        if (self.storage) |*s| s.saveUsage(row) catch {};
+        self.session_totals.add(row);
+        self.last_call = .{
+            .made = true,
+            .input_total = u.input + u.cache_read + u.cache_write,
+            .reported = u.reported,
+            .system_chars = system_prompt.len,
+            .tool_chars = tool_chars,
+            .history_chars = self.history.approx_tokens * 3, // the history's own estimate
+            .window = self.contextWindow(backend, model),
+        };
+        if (self.usage_board) |b| b.publish(self.sessionKey(), self.snapshot());
+    }
+
+    /// The context window of the model that answered, when known.
+    fn contextWindow(self: *const AgentLoop, backend: []const u8, model: []const u8) ?u64 {
+        if (std.mem.eql(u8, backend, "ollama")) return self.config.ollama_num_ctx;
+        if (std.mem.eql(u8, backend, "kernel")) switch (self.backend) {
+            .kernel => |k| return k.ctx_size,
+            else => return null,
+        };
+        return prices.window(model);
+    }
+
+    fn sendToBackendRaw(
         self: *AgentLoop,
         system_prompt: []const u8,
         messages: []const protocol.Message,
