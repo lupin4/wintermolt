@@ -87,6 +87,17 @@ pub const Period = enum {
     }
 };
 
+/// What /think did, for the terminal and chat to word the same way.
+pub const ThinkReply = enum {
+    applied,
+    /// off on a Claude model that may think anyway.
+    applied_may_still_think,
+    /// A Claude 3 model without thinking.
+    model_does_not_think,
+    /// kernel and forAI take no thinking setting.
+    backend_takes_none,
+};
+
 /// Who a call is billed to: a subagent's calls count toward its parent's
 /// conversation and session.
 pub const Context = struct {

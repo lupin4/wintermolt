@@ -275,6 +275,28 @@ pub const AgentLoop = struct {
         return s;
     }
 
+    /// /think: store the level for this session and give it to the live backend.
+    /// switchBackend re-applies it, so it follows /model.
+    pub fn setThink(self: *AgentLoop, level: ?protocol.ThinkLevel) usage.ThinkReply {
+        self.think = level;
+        defer if (self.usage_board) |b| b.publish(self.sessionKey(), self.snapshot());
+        const off = if (level) |l| l == .off else false;
+        switch (self.backend) {
+            .claude => |*c| {
+                c.think = level;
+                return switch (protocol.claudeThinkForm(c.model)) {
+                    .none => .model_does_not_think,
+                    .adaptive => if (off) .applied_may_still_think else .applied,
+                    .budget => .applied,
+                };
+            },
+            .openai => |*o| o.reasoning_effort = level,
+            .ollama => |*o| o.think = if (level) |l| l != .off else ollama_mod.parseThink(compat.getenv("WINTERMOLT_OLLAMA_THINK")),
+            .kernel, .forai => return .backend_takes_none,
+        }
+        return .applied;
+    }
+
     /// A new conversation starts its counts from zero.
     fn resetUsage(self: *AgentLoop) void {
         self.session_totals = .{};
@@ -784,6 +806,7 @@ pub const AgentLoop = struct {
                     self.config.ollama_num_ctx,
                     self.config.ollama_keep_alive,
                 );
+                if (self.think) |l| ollama_client.think = l != .off;
                 if (ollama_client.sendMessage(system_prompt, messages, tool_defs, effective_cb)) |resp| {
                     stderr.writeAll("[fallback] Ollama succeeded\n") catch {};
                     succeeded = true;
@@ -803,6 +826,7 @@ pub const AgentLoop = struct {
                         self.config.openai_model,
                     );
                     openai_client.api_url = self.config.openai_url;
+                    openai_client.reasoning_effort = self.think;
                     if (openai_client.sendMessage(system_prompt, messages, tool_defs, effective_cb)) |resp| {
                         stderr.writeAll("[fallback] OpenAI succeeded\n") catch {};
                         succeeded = true;
@@ -979,6 +1003,7 @@ pub const AgentLoop = struct {
             stderr.print("[backend] Unknown: {s}. Free local (no key): ollama (default), kernel, forai · Cloud (API key): claude, openai, deepseek, qwen, gemini\n", .{backend_name}) catch {};
             return error.BackendUnavailable;
         }
+        _ = self.setThink(self.think); // /think follows /model
     }
 
     /// Get current backend name and model.

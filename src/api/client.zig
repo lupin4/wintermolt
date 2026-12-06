@@ -69,6 +69,8 @@ pub const Client = struct {
     model: []const u8,
     api_url: []const u8,
     max_tokens: u32,
+    /// /think; null leaves the model to its default.
+    think: ?protocol.ThinkLevel = null,
 
     pub fn init(
         alloc: Allocator,
@@ -95,13 +97,15 @@ pub const Client = struct {
         text_cb: ?sse.TextCallback,
     ) !protocol.Response {
         // Serialize request body
+        const wire = protocol.claudeThinking(self.model, self.think, protocol.hasThinking(messages));
         const body = try protocol.serializeRequest(
             self.alloc,
             self.model,
             system_prompt,
             messages,
             tools,
-            self.max_tokens,
+            protocol.claudeMaxTokens(self.max_tokens, wire),
+            wire,
         );
         defer self.alloc.free(body);
 
@@ -127,6 +131,8 @@ pub const Client = struct {
 
         headers = curl_slist_append(headers, "Content-Type: application/json");
         headers = curl_slist_append(headers, "anthropic-version: 2023-06-01");
+        // block_binding (inside adaptive thinking) needs this beta.
+        if (wire.kind == .adaptive) headers = curl_slist_append(headers, "anthropic-beta: thinking-binding-controls-2026-08-01");
 
         // API key header
         var key_header_buf: [512]u8 = undefined;

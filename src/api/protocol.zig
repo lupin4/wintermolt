@@ -142,6 +142,54 @@ pub const ThinkLevel = enum {
     }
 };
 
+/// How a Claude model takes a thinking setting.
+pub const ClaudeThinkForm = enum { adaptive, budget, none };
+
+/// `budget`: the older ids that take budget_tokens (spec §5's list; the bare
+/// `claude-sonnet-4-` prefix would take in Sonnet 4.6). `none`: other Claude 3.
+pub fn claudeThinkForm(model: []const u8) ClaudeThinkForm {
+    const budget_prefixes = [_][]const u8{ "claude-3-7-", "claude-sonnet-4-2025", "claude-sonnet-4-0", "claude-sonnet-4-5", "claude-opus-4-2025", "claude-opus-4-0", "claude-opus-4-1", "claude-opus-4-5", "claude-haiku-4-5" };
+    for (budget_prefixes) |p| if (std.mem.startsWith(u8, model, p)) return .budget;
+    if (std.mem.startsWith(u8, model, "claude-3")) return .none;
+    return .adaptive;
+}
+
+/// What a Claude request says about thinking.
+pub const ThinkingWire = struct {
+    kind: enum { none, adaptive, budget } = .none,
+    effort: ?ThinkLevel = null,
+    budget_tokens: u32 = 0,
+};
+
+/// The thinking fields for `model` at `level`. Unset with thinking already in
+/// the history still sends adaptive, so block_binding can drop a block a
+/// trimmed history invalidated (spec §6); `off` sends nothing (spec §5).
+pub fn claudeThinking(model: []const u8, level: ?ThinkLevel, history_has_thinking: bool) ThinkingWire {
+    switch (claudeThinkForm(model)) {
+        .none => return .{},
+        .budget => return switch (level orelse return .{}) {
+            .off => .{},
+            .low => .{ .kind = .budget, .budget_tokens = 2048 },
+            .medium => .{ .kind = .budget, .budget_tokens = 8192 },
+            .high, .xhigh, .max => .{ .kind = .budget, .budget_tokens = 16000 },
+        },
+        .adaptive => {
+            if (level) |l| return if (l == .off) .{} else .{ .kind = .adaptive, .effort = l };
+            return if (history_has_thinking) .{ .kind = .adaptive } else .{};
+        },
+    }
+}
+
+/// max_tokens with thinking on: 64000 on 4.6 and later with an effort (they all
+/// allow 128K out); budget + 8192 on the budget form, at most 24192.
+pub fn claudeMaxTokens(base: u32, wire: ThinkingWire) u32 {
+    return switch (wire.kind) {
+        .adaptive => if (wire.effort != null) 64000 else base,
+        .budget => wire.budget_tokens + 8192,
+        .none => base,
+    };
+}
+
 /// Token counts a backend reported for one call.
 pub const Usage = struct {
     input: u64 = 0, // billed as input; cache reads and writes are not in it
@@ -184,6 +232,7 @@ pub fn serializeRequest(
     messages: []const Message,
     tools: []const ToolDefinition,
     max_tokens: u32,
+    thinking: ThinkingWire,
 ) ![]u8 {
     var buf: std.Io.Writer.Allocating = .init(alloc);
     const w = &buf.writer;
@@ -208,6 +257,14 @@ pub fn serializeRequest(
 
     // Stream mode
     try w.writeAll(",\"stream\":true");
+    switch (thinking.kind) {
+        .none => {},
+        .adaptive => {
+            try w.writeAll(",\"thinking\":{\"type\":\"adaptive\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}");
+            if (thinking.effort) |e| try w.print(",\"output_config\":{{\"effort\":\"{s}\"}}", .{@tagName(e)});
+        },
+        .budget => try w.print(",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}}}", .{thinking.budget_tokens}),
+    }
 
     // Messages array
     try w.writeAll(",\"messages\":[");
@@ -388,7 +445,7 @@ test "prompt caching: the last block of the last message carries the history bre
     try result.content.append(alloc, .{ .text = "note" });
     try result.content.append(alloc, .{ .tool_result = .{ .tool_use_id = "t1", .content = "a b" } });
 
-    const body = try serializeRequest(alloc, "m", "", &.{ first, reply, result }, &.{}, 64);
+    const body = try serializeRequest(alloc, "m", "", &.{ first, reply, result }, &.{}, 64, .{});
     defer alloc.free(body);
     // Short system prompt and no tools: the history breakpoint is the only one.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "cache_control"));
@@ -399,14 +456,14 @@ test "prompt caching: a text or image block at the end takes the breakpoint too"
     const alloc = std.testing.allocator;
     var text = try Message.initUser(alloc, "hi");
     defer text.deinit(alloc);
-    const t_body = try serializeRequest(alloc, "m", "", &.{text}, &.{}, 64);
+    const t_body = try serializeRequest(alloc, "m", "", &.{text}, &.{}, 64, .{});
     defer alloc.free(t_body);
     try std.testing.expect(std.mem.endsWith(u8, t_body, "{\"type\":\"text\",\"text\":\"hi\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}"));
 
     var img = Message{ .role = .user };
     defer img.deinit(alloc);
     try img.content.append(alloc, .{ .image = .{ .media_type = "image/png", .data = "iVBO" } });
-    const i_body = try serializeRequest(alloc, "m", "", &.{img}, &.{}, 64);
+    const i_body = try serializeRequest(alloc, "m", "", &.{img}, &.{}, 64, .{});
     defer alloc.free(i_body);
     try std.testing.expect(std.mem.indexOf(u8, i_body, "\"data\":\"iVBO\"},\"cache_control\":{\"type\":\"ephemeral\"}}]}]") != null);
 }
@@ -417,7 +474,7 @@ test "prompt caching: a long system prompt and the last tool each carry a breakp
     defer msg.deinit(alloc);
     const long = "s" ** 2049;
     const tools = [_]ToolDefinition{ .{ .name = "a", .description = "", .input_schema_json = "{}" }, .{ .name = "b", .description = "", .input_schema_json = "{}" } };
-    const body = try serializeRequest(alloc, "m", long, &.{msg}, &tools, 64);
+    const body = try serializeRequest(alloc, "m", long, &.{msg}, &tools, 64, .{});
     defer alloc.free(body);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, "cache_control"));
     try std.testing.expect(std.mem.indexOf(u8, body, "\"system\":[{\"type\":\"text\",\"text\":\"" ++ long ++ "\",\"cache_control\":{\"type\":\"ephemeral\"}}]") != null);
@@ -428,7 +485,7 @@ test "prompt caching: a short system prompt stays a plain string" {
     const alloc = std.testing.allocator;
     var msg = try Message.initUser(alloc, "hi");
     defer msg.deinit(alloc);
-    const body = try serializeRequest(alloc, "m", "be brief", &.{msg}, &.{}, 64);
+    const body = try serializeRequest(alloc, "m", "be brief", &.{msg}, &.{}, 64, .{});
     defer alloc.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, ",\"system\":\"be brief\"") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "cache_control"));
@@ -441,7 +498,7 @@ test "claude request: a user image goes as a base64 image block before the text"
     try msg.content.append(alloc, .{ .image = .{ .media_type = "image/png", .data = "iVBORw0KGgo=" } });
     try msg.content.append(alloc, .{ .text = "what is this?" });
 
-    const body = try serializeRequest(alloc, "m", "", &.{msg}, &.{}, 64);
+    const body = try serializeRequest(alloc, "m", "", &.{msg}, &.{}, 64, .{});
     defer alloc.free(body);
     const want = "[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}},{\"type\":\"text\",\"text\":\"what is this?\",\"cache_control\":{\"type\":\"ephemeral\"}}]";
     try std.testing.expect(std.mem.indexOf(u8, body, want) != null);
@@ -472,11 +529,67 @@ test "thinking: serialized back as received, before the tool call" {
     try reply.content.append(alloc, .{ .thinking = .{ .thinking = "a \"q\"", .signature = "sig" } });
     try reply.content.append(alloc, .{ .redacted_thinking = "ZZ" });
     try reply.content.append(alloc, .{ .tool_use = .{ .id = "t1", .name = "ls", .input_json = "{}" } });
-    const body = try serializeRequest(alloc, "m", "", &.{reply}, &.{}, 64);
+    const body = try serializeRequest(alloc, "m", "", &.{reply}, &.{}, 64, .{});
     defer alloc.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "{\"type\":\"thinking\",\"thinking\":\"a \\\"q\\\"\",\"signature\":\"sig\"},{\"type\":\"redacted_thinking\",\"data\":\"ZZ\"},{\"type\":\"tool_use\"") != null);
     try std.testing.expect(hasThinking(&.{reply}));
     var plain = try Message.initUser(alloc, "hi");
     defer plain.deinit(alloc);
     try std.testing.expect(!hasThinking(&.{plain}));
+}
+
+test "claudeThinkForm: budget only for the listed older ids" {
+    try std.testing.expectEqual(ClaudeThinkForm.budget, claudeThinkForm("claude-sonnet-4-20250514"));
+    try std.testing.expectEqual(ClaudeThinkForm.budget, claudeThinkForm("claude-haiku-4-5-20251001"));
+    try std.testing.expectEqual(ClaudeThinkForm.adaptive, claudeThinkForm("claude-sonnet-4-6"));
+    try std.testing.expectEqual(ClaudeThinkForm.adaptive, claudeThinkForm("claude-opus-5-5"));
+    try std.testing.expectEqual(ClaudeThinkForm.none, claudeThinkForm("claude-3-5-haiku-20241022"));
+}
+
+fn thinkBody(model: []const u8, wire: ThinkingWire) ![]u8 {
+    var msg = try Message.initUser(std.testing.allocator, "hi");
+    defer msg.deinit(std.testing.allocator);
+    return serializeRequest(std.testing.allocator, model, "", &.{msg}, &.{}, claudeMaxTokens(8192, wire), wire);
+}
+
+fn contains(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+test "/think wire: adaptive carries effort, block_binding and 64000; budget never carries block_binding" {
+    const a = claudeThinking("claude-sonnet-4-6", .high, false);
+    try std.testing.expectEqual(@as(u32, 64000), claudeMaxTokens(8192, a));
+    const a_body = try thinkBody("claude-sonnet-4-6", a);
+    defer std.testing.allocator.free(a_body);
+    try std.testing.expect(contains(a_body, ",\"thinking\":{\"type\":\"adaptive\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}"));
+    try std.testing.expect(contains(a_body, ",\"output_config\":{\"effort\":\"high\"}"));
+    try std.testing.expect(contains(a_body, "\"max_tokens\":64000"));
+
+    const b = claudeThinking("claude-sonnet-4-20250514", .medium, false);
+    try std.testing.expectEqual(@as(u32, 16384), claudeMaxTokens(8192, b));
+    const b_body = try thinkBody("claude-sonnet-4-20250514", b);
+    defer std.testing.allocator.free(b_body);
+    try std.testing.expect(contains(b_body, ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8192}"));
+    try std.testing.expect(!contains(b_body, "block_binding") and !contains(b_body, "output_config"));
+
+    const m = claudeThinking("claude-opus-4-1", .max, false);
+    try std.testing.expectEqual(@as(u32, 16000), m.budget_tokens);
+    try std.testing.expectEqual(@as(u32, 24192), claudeMaxTokens(8192, m));
+}
+
+test "/think wire: unset with thinking in history still sends adaptive and block_binding" {
+    const w = claudeThinking("claude-opus-5-5", null, true);
+    try std.testing.expect(w.kind == .adaptive and w.effort == null);
+    try std.testing.expectEqual(@as(u32, 8192), claudeMaxTokens(8192, w));
+    const body = try thinkBody("claude-opus-5-5", w);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(contains(body, "block_binding") and !contains(body, "output_config"));
+
+    const none = claudeThinking("claude-opus-5-5", null, false);
+    try std.testing.expect(none.kind == .none);
+    const none_body = try thinkBody("claude-opus-5-5", none);
+    defer std.testing.allocator.free(none_body);
+    try std.testing.expect(!contains(none_body, "\"thinking\""));
+    // off is off, history or not (spec §5).
+    try std.testing.expect(claudeThinking("claude-opus-5-5", .off, true).kind == .none);
 }

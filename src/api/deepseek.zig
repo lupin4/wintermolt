@@ -61,6 +61,8 @@ pub const DeepSeekClient = struct {
     /// openai, deepseek, qwen and gemini, so a failure has to name the one that
     /// was asked rather than reading as DeepSeek for all of them.
     label: []const u8 = "openai",
+    /// /think: low, medium or high (xhigh and max send high); off and null send nothing.
+    reasoning_effort: ?protocol.ThinkLevel = null,
 
     pub fn init(
         alloc: Allocator,
@@ -111,6 +113,7 @@ pub const DeepSeekClient = struct {
             tools_defs,
             self.max_tokens,
             include_usage,
+            self.reasoning_effort,
         );
         defer self.alloc.free(body);
 
@@ -255,6 +258,7 @@ fn serializeOpenAiRequest(
     tools_defs: []const protocol.ToolDefinition,
     max_tokens: u32,
     include_usage: bool,
+    reasoning_effort: ?protocol.ThinkLevel,
 ) ![]u8 {
     var buf: std.Io.Writer.Allocating = .init(alloc);
     const w = &buf.writer;
@@ -265,6 +269,11 @@ fn serializeOpenAiRequest(
     try w.print("{d}", .{max_tokens});
     try w.writeAll(",\"stream\":true");
     if (include_usage) try w.writeAll(",\"stream_options\":{\"include_usage\":true}");
+    if (reasoning_effort) |e| if (e != .off) try w.print(",\"reasoning_effort\":\"{s}\"", .{switch (e) {
+        .low => "low",
+        .medium => "medium",
+        else => "high",
+    }});
 
     // Messages array (system message first, then conversation)
     try w.writeAll(",\"messages\":[");
@@ -487,7 +496,7 @@ test "openai request: a user image goes as an image_url part beside the text" {
     try msg.content.append(alloc, .{ .image = .{ .media_type = "image/png", .data = "iVBORw0KGgo=" } });
     try msg.content.append(alloc, .{ .text = "what is this?" });
 
-    const body = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false);
+    const body = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false, null);
     defer alloc.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body,
         \\{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},{"type":"text","text":"what is this?"}]}
@@ -499,7 +508,7 @@ test "openai request: a text-only message stays a plain string" {
     var msg = try protocol.Message.initUser(alloc, "hi");
     defer msg.deinit(alloc);
 
-    const body = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false);
+    const body = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false, null);
     defer alloc.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body,
         \\{"role":"user","content":"hi"}
@@ -513,7 +522,7 @@ test "openai request: an image a tool returned follows its tool message as a use
     defer msg.deinit(alloc);
     try msg.content.append(alloc, .{ .tool_result = .{ .tool_use_id = "t1", .content = "Image attached.", .content_blocks = &blocks } });
 
-    const body = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false);
+    const body = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false, null);
     defer alloc.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body,
         \\{"role":"tool","tool_call_id":"t1","content":"Image attached."},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,/9j/"}}]}
@@ -524,10 +533,10 @@ test "stream_options: sent when asked, and a 400 naming it is recognised" {
     const alloc = std.testing.allocator;
     var msg = try protocol.Message.initUser(alloc, "hi");
     defer msg.deinit(alloc);
-    const with = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, true);
+    const with = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, true, null);
     defer alloc.free(with);
     try std.testing.expect(std.mem.indexOf(u8, with, ",\"stream\":true,\"stream_options\":{\"include_usage\":true}") != null);
-    const without = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false);
+    const without = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false, null);
     defer alloc.free(without);
     try std.testing.expect(std.mem.indexOf(u8, without, "stream_options") == null);
 
@@ -542,8 +551,22 @@ test "openai request: a Claude thinking block is left out, the text kept" {
     defer reply.content.deinit(alloc);
     try reply.content.append(alloc, .{ .thinking = .{ .thinking = "secret plan", .signature = "sig" } });
     try reply.content.append(alloc, .{ .text = "ok" });
-    const body = try serializeOpenAiRequest(alloc, "m", "", &.{reply}, &.{}, 64, false);
+    const body = try serializeOpenAiRequest(alloc, "m", "", &.{reply}, &.{}, 64, false, null);
     defer alloc.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "secret plan") == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"ok\"") != null);
+}
+
+test "reasoning_effort: xhigh sends high; unset and off send nothing" {
+    const alloc = std.testing.allocator;
+    var msg = try protocol.Message.initUser(alloc, "hi");
+    defer msg.deinit(alloc);
+    const x = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false, .xhigh);
+    defer alloc.free(x);
+    try std.testing.expect(std.mem.indexOf(u8, x, ",\"reasoning_effort\":\"high\"") != null);
+    const n = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false, null);
+    defer alloc.free(n);
+    const o = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false, .off);
+    defer alloc.free(o);
+    try std.testing.expect(std.mem.indexOf(u8, n, "reasoning_effort") == null and std.mem.indexOf(u8, o, "reasoning_effort") == null);
 }
