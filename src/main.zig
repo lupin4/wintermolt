@@ -2144,6 +2144,7 @@ test {
     _ = @import("api/deepseek.zig");
     _ = @import("api/ndjson.zig");
     _ = @import("api/prices.zig");
+    _ = @import("agent/usage.zig");
     _ = @import("api/ollama.zig");
     _ = @import("api/openai_sse.zig");
     _ = @import("api/protocol.zig");

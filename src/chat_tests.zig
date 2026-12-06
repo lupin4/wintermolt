@@ -11,4 +11,6 @@ test {
     _ = @import("chat/queue.zig");
     // Here for the sqlite3 this root links: the history store's titles.
     _ = @import("agent/storage.zig");
+    _ = @import("agent/usage.zig");
+    _ = @import("agent/storage_usage_tests.zig");
 }
