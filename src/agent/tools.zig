@@ -267,69 +267,59 @@ pub fn getCoreDefinitions() []const protocol.ToolDefinition {
     return core_filtered_buf[0..count];
 }
 
-/// Get tool definitions relevant to the user's message.
-/// Always includes core tools. Extended tools load by keyword match.
+/// The tools a conversation has been offered so far. The API reads the tool
+/// list before anything else, so a list that changes every turn voids the
+/// prompt cache for the whole request; this one only grows.
+pub const StickySet = struct {
+    catalog: [tool_definitions.len]bool = @splat(false),
+    skills: bool = false,
+
+    pub fn clear(self: *StickySet) void {
+        self.* = .{};
+    }
+};
+
+/// Tool definitions for this turn: core tools, every extended tool a message
+/// of this conversation has matched by keyword (marked in `sticky`), in
+/// catalog order, then the runtime skill tools once any message matched one.
+/// Text under 3 bytes adds nothing: the full catalog would overflow a small
+/// local model's context (port of Wintermute 717a96e).
 /// `has_image`: the user attached an image this turn. camera_capture is then
 /// left out: offered it, gemma4 calls `view` on a made-up path instead of
 /// looking at the image it was given.
-pub fn getRelevantDefinitions(user_text: []const u8, has_image: bool) []const protocol.ToolDefinition {
-    // Empty or very short text = core tools only (NOT the full catalog).
-    // The only callers of this function are the small-model tiers
-    // (haiku/local), so returning the full catalog here overflows their
-    // context (the full tool set ≈ 140KB ≈ 35k tokens vs num_ctx 8192 →
-    // done_reason=length, eval_count=1, empty reply — "hi" in web chat hung
-    // forever). Core definitions keep the essential tools visible without
-    // the catalog. (port of Wintermute 717a96e)
-    if (user_text.len < 3) return getCoreDefinitions();
-
-    // 0.17 removed the `**` array-repeat operator (it now tokenizes as two `*`).
-    // @splat is the replacement and behaves identically on 0.16, so no feature test.
-    var included: [tool_definitions.len]bool = @splat(false);
-    var count: usize = 0;
-
-    // Always include core tools (subject to policy)
+pub fn getStickyDefinitions(sticky: *StickySet, user_text: []const u8, has_image: bool) []const protocol.ToolDefinition {
     for (&tool_definitions, 0..) |*td, idx| {
-        if (isCoreTool(td.name) and isToolPermitted(td.name)) {
-            filtered_buf[count] = td.*;
-            included[idx] = true;
-            count += 1;
-        }
+        if (isCoreTool(td.name)) sticky.catalog[idx] = true;
     }
-
-    // Check extended tools by keyword matching against user text
-    for (&extended_triggers) |*trigger| {
-        if (has_image and std.mem.eql(u8, trigger.tool_name, "camera_capture")) continue;
-        var matched = false;
-        for (trigger.keywords) |keyword| {
-            if (containsKeyword(user_text, keyword)) {
-                matched = true;
+    if (user_text.len >= 3) {
+        for (&extended_triggers) |*trigger| {
+            for (trigger.keywords) |keyword| {
+                if (!containsKeyword(user_text, keyword)) continue;
+                for (&tool_definitions, 0..) |*td, idx| {
+                    if (std.mem.eql(u8, td.name, trigger.tool_name)) sticky.catalog[idx] = true;
+                }
                 break;
             }
         }
-        if (matched) {
-            for (&tool_definitions, 0..) |*td, idx| {
-                if (!included[idx] and std.mem.eql(u8, td.name, trigger.tool_name) and isToolPermitted(td.name)) {
-                    filtered_buf[count] = td.*;
-                    included[idx] = true;
-                    count += 1;
-                    break;
-                }
-            }
+        if (skill_registry_ptr) |registry| {
+            if (registry.hasKeywordMatch(user_text)) sticky.skills = true;
         }
     }
 
-    // Append runtime skill tool definitions (loaded from plugins)
-    if (skill_registry_ptr) |registry| {
-        const rt_defs = registry.getToolDefinitions();
-        for (rt_defs) |rtd| {
+    var count: usize = 0;
+    for (&tool_definitions, 0..) |*td, idx| {
+        if (!sticky.catalog[idx] or !isToolPermitted(td.name)) continue;
+        if (has_image and std.mem.eql(u8, td.name, "camera_capture")) continue;
+        filtered_buf[count] = td.*;
+        count += 1;
+    }
+    if (sticky.skills) if (skill_registry_ptr) |registry| {
+        for (registry.getToolDefinitions()) |rtd| {
             if (count >= filtered_buf.len) break;
-            if (registry.hasKeywordMatch(user_text) or user_text.len < 3) {
-                filtered_buf[count] = rtd;
-                count += 1;
-            }
+            filtered_buf[count] = rtd;
+            count += 1;
         }
-    }
-
+    };
     return filtered_buf[0..count];
 }
 
@@ -802,3 +792,25 @@ pub const tool_definitions = [_]protocol.ToolDefinition{
         ,
     },
 };
+
+fn hasTool(defs: []const protocol.ToolDefinition, name: []const u8) bool {
+    return indexOfTool(defs, name) != null;
+}
+
+fn indexOfTool(defs: []const protocol.ToolDefinition, name: []const u8) ?usize {
+    for (defs, 0..) |d, i| if (std.mem.eql(u8, d.name, name)) return i;
+    return null;
+}
+
+test "sticky tools: a later message adds its tool and keeps the earlier one, in catalog order" {
+    var sticky: StickySet = .{};
+    const first = getStickyDefinitions(&sticky, "is tailscale up", false);
+    try std.testing.expect(hasTool(first, "tailscale") and !hasTool(first, "browser_control"));
+    const second = getStickyDefinitions(&sticky, "open chrome", false);
+    try std.testing.expect(hasTool(second, "browser_control") and hasTool(second, "tailscale"));
+    try std.testing.expect(indexOfTool(second, "browser_control").? < indexOfTool(second, "tailscale").?);
+    const third = getStickyDefinitions(&sticky, "nothing matches here", false);
+    try std.testing.expectEqual(second.len, third.len);
+    sticky.clear();
+    try std.testing.expect(!hasTool(getStickyDefinitions(&sticky, "nothing matches here", false), "tailscale"));
+}

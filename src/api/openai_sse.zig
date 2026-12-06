@@ -51,6 +51,8 @@ pub const OpenAiStreamParser = struct {
     /// The first bytes of the body as sent. A non-2xx body is JSON, not SSE, so
     /// no line of it is parsed; httpErrorText reads it from here.
     raw_head: ArrayList(u8) = .empty,
+    /// From the final chunk, when the request asked for stream_options.
+    usage: protocol.Usage = .{},
 
     const raw_head_cap = 4096;
 
@@ -95,6 +97,7 @@ pub const OpenAiStreamParser = struct {
         if (self.stream_error) |msg| self.alloc.free(msg);
         self.stream_error = null;
         self.raw_head.clearRetainingCapacity();
+        self.usage = .{};
     }
 
     /// Feed raw SSE data from curl callback.
@@ -151,6 +154,20 @@ pub const OpenAiStreamParser = struct {
     }
 
     fn parseChunk(self: *OpenAiStreamParser, json: []const u8) void {
+        // The usage chunk: {"choices":[],"usage":{"prompt_tokens":N,
+        // "completion_tokens":N, and cached_tokens (OpenAI) or
+        // prompt_cache_hit_tokens (DeepSeek)}}. prompt_tokens counts the
+        // cached ones too; Usage.input does not.
+        if (sse_utils.findJsonUint(json, "prompt_tokens")) |prompt| {
+            const cached = sse_utils.findJsonUint(json, "cached_tokens") orelse
+                sse_utils.findJsonUint(json, "prompt_cache_hit_tokens") orelse 0;
+            self.usage = .{
+                .input = prompt -| cached,
+                .output = sse_utils.findJsonUint(json, "completion_tokens") orelse 0,
+                .cache_read = cached,
+                .reported = true,
+            };
+        }
         // Extract finish_reason if present
         if (sse_utils.findJsonString(json, "finish_reason")) |reason| {
             if (std.mem.eql(u8, reason, "stop")) {
@@ -244,6 +261,7 @@ pub const OpenAiStreamParser = struct {
     pub fn toResponse(self: *OpenAiStreamParser) protocol.Response {
         var response = protocol.Response.init(self.alloc);
         response.stop_reason = self.stop_reason;
+        response.usage = self.usage;
 
         // Add accumulated text as a content block
         if (self.text_buf.items.len > 0) {
@@ -543,4 +561,35 @@ test "http error: the body's message is kept, on one line or pretty-printed" {
     try std.testing.expectEqualStrings("Bad Gateway", parser.httpErrorText());
     parser.reset();
     try std.testing.expectEqualStrings("", parser.httpErrorText());
+}
+
+test "usage: OpenAI's final chunk, cached tokens split out of the prompt" {
+    var p = OpenAiStreamParser.init(std.testing.allocator, null);
+    defer p.deinit();
+    try p.feed("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n" ++
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":1024}}}\n\ndata: [DONE]\n\n");
+    var r = p.toResponse();
+    defer r.deinit();
+    defer for (r.content.items) |b| if (b == .text) std.testing.allocator.free(b.text);
+    try std.testing.expectEqual(protocol.Usage{ .input = 176, .output = 30, .cache_read = 1024, .reported = true }, r.usage);
+}
+
+test "usage: DeepSeek's cache-hit field" {
+    var p = OpenAiStreamParser.init(std.testing.allocator, null);
+    defer p.deinit();
+    try p.feed("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":9,\"prompt_cache_hit_tokens\":384,\"prompt_cache_miss_tokens\":116}}\n\n");
+    var r = p.toResponse();
+    defer r.deinit();
+    try std.testing.expectEqual(@as(u64, 384), r.usage.cache_read);
+    try std.testing.expectEqual(@as(u64, 116), r.usage.input);
+}
+
+test "usage: no usage chunk, reported stays false" {
+    var p = OpenAiStreamParser.init(std.testing.allocator, null);
+    defer p.deinit();
+    try p.feed("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+    var r = p.toResponse();
+    defer r.deinit();
+    defer for (r.content.items) |b| if (b == .text) std.testing.allocator.free(b.text);
+    try std.testing.expect(!r.usage.reported);
 }

@@ -205,6 +205,7 @@ pub const KernelClient = struct {
                     .tool_use => |tu| try w.print("[tool_use {s}({s})]", .{ tu.name, tu.input_json }),
                     .tool_result => |tr| try w.print("[tool_result: {s}]", .{tr.content}),
                     .image => try w.writeAll("[image omitted — kernel backend is text-only]"),
+                    .thinking, .redacted_thinking => {}, // Claude's own
                 }
             }
             const content_slice = try buf.toOwnedSlice();
@@ -298,6 +299,9 @@ pub const KernelClient = struct {
         const text_owned = try self.alloc.dupe(u8, accumulated.items);
         try resp.content.append(self.alloc, .{ .text = text_owned });
         resp.stop_reason = if (generated >= self.max_tokens) .max_tokens else .end_turn;
+        resp.usage = .{ .input = @intCast(n_prompt), .output = generated, .reported = true };
+        resp.backend = "kernel";
+        resp.model = self.model_alias;
         return resp;
     }
 };

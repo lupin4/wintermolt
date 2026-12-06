@@ -49,6 +49,8 @@ pub const History = struct {
                     .tool_use => |tu| self.approx_tokens -|= (tu.input_json.len + tu.name.len) / 3,
                     .tool_result => |tr| self.approx_tokens -|= tr.content.len / 3,
                     .image => self.approx_tokens -|= 1600,
+                    .thinking => |t| self.approx_tokens -|= (t.thinking.len + t.signature.len) / 3,
+                    .redacted_thinking => |d| self.approx_tokens -|= d.len / 3,
                 }
             }
             msg.deinit(self.alloc);
@@ -97,6 +99,7 @@ pub const History = struct {
                     } });
                     self.approx_tokens += tr.content.len / 3;
                 },
+                .thinking, .redacted_thinking => try self.copyThinking(&copy, block),
             }
         }
         try self.messages.append(self.alloc, copy);
@@ -142,10 +145,30 @@ pub const History = struct {
                 .tool_result => {
                     // Tool results don't appear in assistant messages
                 },
+                .thinking, .redacted_thinking => try self.copyThinking(&msg, block),
             }
         }
 
         try self.messages.append(self.alloc, msg);
+    }
+
+    /// Deep-copy a thinking block into `msg`, counting it as text: it is sent
+    /// back to Claude with the turn, so it takes context.
+    fn copyThinking(self: *History, msg: *protocol.Message, block: protocol.ContentBlock) !void {
+        switch (block) {
+            .thinking => |t| {
+                try msg.content.append(self.alloc, .{ .thinking = .{
+                    .thinking = try self.alloc.dupe(u8, t.thinking),
+                    .signature = try self.alloc.dupe(u8, t.signature),
+                } });
+                self.approx_tokens += (t.thinking.len + t.signature.len) / 3;
+            },
+            .redacted_thinking => |d| {
+                try msg.content.append(self.alloc, .{ .redacted_thinking = try self.alloc.dupe(u8, d) });
+                self.approx_tokens += d.len / 3;
+            },
+            else => unreachable,
+        }
     }
 
     /// Add tool results as a user message (API requires this pattern).
@@ -244,6 +267,8 @@ pub const History = struct {
                     .tool_use => |tu| self.approx_tokens -|= (tu.input_json.len + tu.name.len) / 3,
                     .tool_result => |tr| self.approx_tokens -|= tr.content.len / 3,
                     .image => self.approx_tokens -|= 1600,
+                    .thinking => |t| self.approx_tokens -|= (t.thinking.len + t.signature.len) / 3,
+                    .redacted_thinking => |d| self.approx_tokens -|= d.len / 3,
                 }
             }
             msg.deinit(self.alloc);

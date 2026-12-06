@@ -37,6 +37,8 @@ const camera_tool = @import("../tools/camera.zig");
 const workspace = @import("workspace.zig");
 const skill_md = @import("skill_md.zig");
 const control = @import("control.zig");
+const usage = @import("usage.zig");
+const prices = @import("../api/prices.zig");
 
 // Output leak guard (redact.zig): per-reply redactor + inner callback at module
 // scope (TextCallback carries no userdata). Replies are sequential per process.
@@ -54,6 +56,15 @@ pub const Backend = union(enum) {
     openai: deepseek_mod.DeepSeekClient,
     kernel: kernel_mod.KernelClient,
     forai: forai_mod.ForAIClient,
+
+    /// The name its answers and usage rows carry: an OpenAI-compatible
+    /// backend's label (deepseek, qwen, gemini), else the backend.
+    pub fn stamp(self: Backend) []const u8 {
+        return switch (self) {
+            .openai => |o| o.label,
+            else => @tagName(self),
+        };
+    }
 };
 
 pub const AgentLoop = struct {
@@ -96,6 +107,26 @@ pub const AgentLoop = struct {
     tool_done_callback: ?*const fn ([]const u8, bool) void,
     perspective_callback: ?*const fn ([]const u8) void,
     web_message_id: ?[]const u8,
+
+    /// The tools this conversation has been offered (tools.StickySet); it
+    /// only grows, so the prompt cache survives from turn to turn.
+    sticky_tools: tools.StickySet = .{},
+
+    /// /think for this session; null leaves each backend to its default.
+    think: ?protocol.ThinkLevel = null,
+    /// The usage table's session key (sessionKey); owned.
+    session_key_owned: ?[]u8 = null,
+    /// A subagent's parent conversation (borrowed); rows use it in place of
+    /// conversation_id.
+    usage_conversation_id: ?[]const u8 = null,
+    session_totals: usage.Totals = .{},
+    last_call: usage.LastCall = .{},
+    /// Where chat's reader thread reads /status and /context (chat only).
+    usage_board: ?*usage.Board = null,
+    /// Who answered the last call (borrowed: literals and config- or
+    /// client-owned names, as Response stamps them).
+    last_backend: []const u8 = "",
+    last_model: []const u8 = "",
 
     /// A voice conversation pauses between turns, so keep a local model loaded
     /// 30 minutes rather than Ollama's 5 (unless WINTERMOLT_OLLAMA_KEEP_ALIVE
@@ -235,6 +266,68 @@ pub const AgentLoop = struct {
         }
         if (self.scheduler) |*s| s.deinit();
         if (self.storage) |*s| s.deinit();
+        if (self.session_key_owned) |k| self.alloc.free(k);
+    }
+
+    /// The chat session key, or "repl" for the terminal.
+    pub fn sessionKey(self: *const AgentLoop) []const u8 {
+        return self.session_key_owned orelse "repl";
+    }
+
+    pub fn setSessionKey(self: *AgentLoop, key: []const u8) !void {
+        const owned = try self.alloc.dupe(u8, key);
+        if (self.session_key_owned) |old| self.alloc.free(old);
+        self.session_key_owned = owned;
+    }
+
+    /// What /status and /context show for this agent.
+    pub fn snapshot(self: *const AgentLoop) usage.Snapshot {
+        var s: usage.Snapshot = .{ .think = self.think, .totals = self.session_totals, .last = self.last_call };
+        const info = self.getBackendInfo();
+        // stamp, not info.name: a fallback is a name differing from what answers carry.
+        s.setStrings(self.backend.stamp(), info.model, self.usage_conversation_id orelse self.conversation_id);
+        s.setAnswered(self.last_backend, self.last_model);
+        return s;
+    }
+
+    /// /think: store the level for this session and give it to the live backend.
+    /// switchBackend re-applies it, so it follows /model.
+    pub fn setThink(self: *AgentLoop, level: ?protocol.ThinkLevel) usage.ThinkReply {
+        self.think = level;
+        switch (self.backend) {
+            .claude => |*c| {
+                c.think = level;
+                c.thought_while_off = false; // learned again under the new level
+            },
+            .openai => |*o| o.reasoning_effort = level,
+            .ollama => |*o| o.think = if (level) |l| l != .off else ollama_mod.parseThink(compat.getenv("WINTERMOLT_OLLAMA_THINK")),
+            .kernel, .forai => {},
+        }
+        if (self.usage_board) |b| b.publish(self.sessionKey(), self.snapshot());
+        return self.thinkReply();
+    }
+
+    /// What the live backend does with the current /think level.
+    pub fn thinkReply(self: *const AgentLoop) usage.ThinkReply {
+        const off = if (self.think) |l| l == .off else false;
+        return switch (self.backend) {
+            .claude => |c| switch (protocol.claudeThinkForm(c.model)) {
+                .none => .model_does_not_think,
+                .adaptive => if (off) .applied_may_still_think else .applied,
+                .budget => .applied,
+            },
+            .openai, .ollama => .applied,
+            .kernel, .forai => .backend_takes_none,
+        };
+    }
+
+    /// A new conversation starts its counts from zero.
+    fn resetUsage(self: *AgentLoop) void {
+        self.session_totals = .{};
+        self.last_call = .{};
+        self.last_backend = "";
+        self.last_model = "";
+        if (self.usage_board) |b| b.publish(self.sessionKey(), self.snapshot());
     }
 
     /// Re-bind the tools module's global pointers to this agent's state.
@@ -287,16 +380,20 @@ pub const AgentLoop = struct {
         const turns = try storage_mod.textTurns(self.alloc, saved);
         defer storage_mod.freeTurns(self.alloc, turns);
         try self.loadTurns(turns);
+        self.sticky_tools.clear();
         self.conversation_id = try s.alloc.dupe(u8, conv_id);
         self.message_sequence = @intCast(saved[saved.len - 1].sequence_num + 1);
+        self.resetUsage();
     }
 
     /// Archive current conversation and reset history.
     pub fn archiveAndReset(self: *AgentLoop) void {
         self.history.deinit();
         self.history = history_mod.History.init(self.alloc);
+        self.sticky_tools.clear();
         self.startConversation();
         self.message_sequence = 0;
+        self.resetUsage();
     }
 
     /// Process a user input message through the agentic loop.
@@ -349,6 +446,12 @@ pub const AgentLoop = struct {
             const subagent_mod = @import("subagent.zig");
             const mgr: *subagent_mod.SubagentManager = @ptrCast(@alignCast(mgr_opaque));
             tools.setSubagentManager(mgr, self.depth);
+            mgr.parent = .{
+                .conversation_id = self.usage_conversation_id orelse self.conversation_id,
+                .session_key = self.sessionKey(),
+                .think = self.think,
+                .totals = &self.session_totals,
+            };
         }
         defer tools.setSubagentManager(null, 0);
 
@@ -357,7 +460,7 @@ pub const AgentLoop = struct {
         // request that declares tools, and every client omits the field when
         // the list is empty.
         const relevant_tools: []const protocol.ToolDefinition = if (self.config.tools_enabled)
-            tools.getRelevantDefinitions(user_text, image != null)
+            tools.getStickyDefinitions(&self.sticky_tools, user_text, image != null)
         else
             &.{};
 
@@ -569,8 +672,80 @@ pub const AgentLoop = struct {
         return client.sendMessage(system_prompt, messages, tool_defs, cb);
     }
 
-    /// Send a message via the active backend (Claude, Ollama, or OpenAI-compatible).
+    /// Send a message via the active backend (Claude, Ollama, or
+    /// OpenAI-compatible), and record the call (recordUsage).
     pub fn sendToBackend(
+        self: *AgentLoop,
+        system_prompt: []const u8,
+        messages: []const protocol.Message,
+        text_cb: ?sse.TextCallback,
+        tool_defs: []const protocol.ToolDefinition,
+    ) !protocol.Response {
+        const resp = try self.sendToBackendRaw(system_prompt, messages, text_cb, tool_defs);
+        self.recordUsage(&resp, system_prompt, tool_defs);
+        return resp;
+    }
+
+    /// One usage row for the call just made, the session's totals, and /context's
+    /// numbers. The row names the backend that answered, a fallback included.
+    /// Without reported counts it estimates at 3 characters a token.
+    fn recordUsage(self: *AgentLoop, resp: *const protocol.Response, system_prompt: []const u8, tool_defs: []const protocol.ToolDefinition) void {
+        const info = self.getBackendInfo();
+        const backend = if (resp.backend.len > 0) resp.backend else info.name;
+        const model = if (resp.model.len > 0) resp.model else info.model;
+
+        var tool_chars: usize = 0;
+        for (tool_defs) |t| tool_chars += t.name.len + t.description.len + t.input_schema_json.len;
+
+        var u = resp.usage;
+        if (!u.reported) {
+            u.input = system_prompt.len / 3 + tool_defs.len * 200 / 3 + self.history.approx_tokens;
+            var out_chars: usize = 0;
+            for (resp.content.items) |b| switch (b) {
+                .text => |t| out_chars += t.len,
+                .tool_use => |tu| out_chars += tu.input_json.len,
+                else => {},
+            };
+            u.output = out_chars / 3;
+        }
+
+        self.last_backend = backend;
+        self.last_model = model;
+        // A Claude model that thinks under /think off thinks regardless; from
+        // now on its requests keep block_binding (protocol.claudeLevel).
+        if (self.think == .off and std.mem.eql(u8, backend, "claude")) switch (self.backend) {
+            .claude => |*c| for (resp.content.items) |b| {
+                if (b == .thinking or b == .redacted_thinking) c.thought_while_off = true;
+            },
+            else => {},
+        };
+
+        const row = usage.makeRow(fsio.timestamp(), self.usage_conversation_id orelse self.conversation_id, self.sessionKey(), backend, model, u);
+        if (self.storage) |*s| s.saveUsage(row) catch {};
+        self.session_totals.add(row);
+        self.last_call = .{
+            .made = true,
+            .input_total = u.input + u.cache_read + u.cache_write,
+            .reported = u.reported,
+            .system_chars = system_prompt.len,
+            .tool_chars = tool_chars,
+            .history_chars = self.history.approx_tokens * 3, // the history's own estimate
+            .window = self.contextWindow(backend, model),
+        };
+        if (self.usage_board) |b| b.publish(self.sessionKey(), self.snapshot());
+    }
+
+    /// The context window of the model that answered, when known.
+    fn contextWindow(self: *const AgentLoop, backend: []const u8, model: []const u8) ?u64 {
+        if (std.mem.eql(u8, backend, "ollama")) return self.config.ollama_num_ctx;
+        if (std.mem.eql(u8, backend, "kernel")) switch (self.backend) {
+            .kernel => |k| return k.ctx_size,
+            else => return null,
+        };
+        return prices.window(model);
+    }
+
+    fn sendToBackendRaw(
         self: *AgentLoop,
         system_prompt: []const u8,
         messages: []const protocol.Message,
@@ -669,6 +844,7 @@ pub const AgentLoop = struct {
                     self.config.ollama_num_ctx,
                     self.config.ollama_keep_alive,
                 );
+                if (self.think) |l| ollama_client.think = l != .off;
                 if (ollama_client.sendMessage(system_prompt, messages, tool_defs, effective_cb)) |resp| {
                     stderr.writeAll("[fallback] Ollama succeeded\n") catch {};
                     succeeded = true;
@@ -688,6 +864,7 @@ pub const AgentLoop = struct {
                         self.config.openai_model,
                     );
                     openai_client.api_url = self.config.openai_url;
+                    openai_client.reasoning_effort = self.think;
                     if (openai_client.sendMessage(system_prompt, messages, tool_defs, effective_cb)) |resp| {
                         stderr.writeAll("[fallback] OpenAI succeeded\n") catch {};
                         succeeded = true;
@@ -864,6 +1041,7 @@ pub const AgentLoop = struct {
             stderr.print("[backend] Unknown: {s}. Free local (no key): ollama (default), kernel, forai · Cloud (API key): claude, openai, deepseek, qwen, gemini\n", .{backend_name}) catch {};
             return error.BackendUnavailable;
         }
+        _ = self.setThink(self.think); // /think follows /model
     }
 
     /// Get current backend name and model.
@@ -1097,3 +1275,8 @@ pub const AgentLoop = struct {
         buf.appendSlice(alloc, text) catch {};
     }
 };
+
+test "Backend.stamp: an OpenAI-compatible backend goes by its label, as its answers do" {
+    const b: Backend = .{ .openai = .{ .alloc = std.testing.allocator, .api_key = "", .model = "deepseek-chat", .api_url = "", .max_tokens = 1, .label = "deepseek" } };
+    try std.testing.expectEqualStrings("deepseek", b.stamp());
+}

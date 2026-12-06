@@ -51,6 +51,13 @@ pub const StreamParser = struct {
     tool_ids: ArrayList([]u8) = .empty,
     tool_names: ArrayList([]u8) = .empty,
     tool_inputs: ArrayList(ArrayList(u8)) = .empty,
+    /// Claude's thinking blocks: their text and signature, and redacted data.
+    thinking_texts: ArrayList(ArrayList(u8)) = .empty,
+    thinking_sigs: ArrayList(ArrayList(u8)) = .empty,
+    redacted: ArrayList([]u8) = .empty,
+    /// Every block in the order its content_block_start arrived: Claude needs
+    /// thinking sent back where it was, before the tool call it led to.
+    order: ArrayList(Slot) = .empty,
     /// Current block type being accumulated ("text" or "tool_use")
     current_block_type: ?[]const u8 = null,
     current_block_index: ?usize = null,
@@ -67,6 +74,22 @@ pub const StreamParser = struct {
     stream_failed: bool = false,
     /// That event's message, owned. Optional — stream_failed stands on its own.
     stream_error: ?[]u8 = null,
+    /// The first bytes of the body as sent. An error body is JSON, not SSE, and
+    /// the line buffer is cleared at its newline; httpErrorText reads it here.
+    raw_head: ArrayList(u8) = .empty,
+    /// From message_start (input, cache) and message_delta (output, cumulative).
+    usage: protocol.Usage = .{},
+
+    const raw_head_cap = 4096;
+
+    /// A block's kind and its index in that kind's list (text: the stream index).
+    const Slot = struct { kind: enum { text, tool, thinking, redacted }, i: usize };
+
+    fn freeThinking(self: *StreamParser) void {
+        for (self.thinking_texts.items) |*t| t.deinit(self.alloc);
+        for (self.thinking_sigs.items) |*t| t.deinit(self.alloc);
+        for (self.redacted.items) |d| self.alloc.free(d);
+    }
 
     pub fn init(alloc: Allocator, text_cb: ?TextCallback) StreamParser {
         return .{
@@ -84,8 +107,14 @@ pub const StreamParser = struct {
         self.tool_names.deinit(self.alloc);
         for (self.tool_inputs.items) |*inp| inp.deinit(self.alloc);
         self.tool_inputs.deinit(self.alloc);
+        self.freeThinking();
+        self.thinking_texts.deinit(self.alloc);
+        self.thinking_sigs.deinit(self.alloc);
+        self.redacted.deinit(self.alloc);
+        self.order.deinit(self.alloc);
         self.line_buf.deinit(self.alloc);
         if (self.stream_error) |msg| self.alloc.free(msg);
+        self.raw_head.deinit(self.alloc);
     }
 
     /// Reset accumulated state for retry (e.g., after HTTP 429).
@@ -99,6 +128,11 @@ pub const StreamParser = struct {
         self.tool_names.clearRetainingCapacity();
         for (self.tool_inputs.items) |*inp| inp.deinit(self.alloc);
         self.tool_inputs.clearRetainingCapacity();
+        self.freeThinking();
+        self.thinking_texts.clearRetainingCapacity();
+        self.thinking_sigs.clearRetainingCapacity();
+        self.redacted.clearRetainingCapacity();
+        self.order.clearRetainingCapacity();
         self.line_buf.clearRetainingCapacity();
         self.current_block_type = null;
         self.current_block_index = null;
@@ -107,10 +141,14 @@ pub const StreamParser = struct {
         self.stream_failed = false;
         if (self.stream_error) |msg| self.alloc.free(msg);
         self.stream_error = null;
+        self.raw_head.clearRetainingCapacity();
+        self.usage = .{};
     }
 
     /// Feed a chunk of raw SSE data from curl. May contain partial lines.
     pub fn feed(self: *StreamParser, chunk: []const u8) !void {
+        const room = raw_head_cap - self.raw_head.items.len;
+        try self.raw_head.appendSlice(self.alloc, chunk[0..@min(room, chunk.len)]);
         for (chunk) |byte| {
             if (byte == '\n') {
                 const line = self.line_buf.items;
@@ -149,6 +187,7 @@ pub const StreamParser = struct {
 
     fn handleEvent(self: *StreamParser, etype: EventType, data: []const u8) !void {
         switch (etype) {
+            .message_start => self.handleMessageStart(data),
             .content_block_start => try self.handleBlockStart(data),
             .content_block_delta => try self.handleBlockDelta(data),
             .content_block_stop => self.handleBlockStop(),
@@ -173,6 +212,7 @@ pub const StreamParser = struct {
                         const empty = try self.alloc.alloc(u8, 0);
                         try self.text_blocks.append(self.alloc, empty);
                     }
+                    try self.order.append(self.alloc, .{ .kind = .text, .i = idx orelse 0 });
                 } else if (std.mem.eql(u8, btype, "tool_use")) {
                     self.current_block_type = "tool_use";
                     // Extract id and name
@@ -183,6 +223,16 @@ pub const StreamParser = struct {
                     try self.tool_ids.append(self.alloc, id_copy);
                     try self.tool_names.append(self.alloc, name_copy);
                     try self.tool_inputs.append(self.alloc, .empty);
+                    try self.order.append(self.alloc, .{ .kind = .tool, .i = self.tool_ids.items.len - 1 });
+                } else if (std.mem.eql(u8, btype, "thinking")) {
+                    self.current_block_type = "thinking";
+                    try self.thinking_texts.append(self.alloc, .empty);
+                    try self.thinking_sigs.append(self.alloc, .empty);
+                    try self.order.append(self.alloc, .{ .kind = .thinking, .i = self.thinking_texts.items.len - 1 });
+                } else if (std.mem.eql(u8, btype, "redacted_thinking")) {
+                    self.current_block_type = "redacted_thinking";
+                    try self.redacted.append(self.alloc, try self.alloc.dupe(u8, findJsonString(block_json, "data") orelse ""));
+                    try self.order.append(self.alloc, .{ .kind = .redacted, .i = self.redacted.items.len - 1 });
                 }
             }
         }
@@ -211,6 +261,15 @@ pub const StreamParser = struct {
                             self.text_blocks.items[idx] = new;
                         }
                     }
+                } else if (std.mem.eql(u8, dtype, "thinking_delta")) {
+                    // Never shown: thinking is not passed to text_cb.
+                    if (findJsonString(delta_json, "thinking")) |t| if (self.thinking_texts.items.len > 0) {
+                        try self.thinking_texts.items[self.thinking_texts.items.len - 1].appendSlice(self.alloc, t);
+                    };
+                } else if (std.mem.eql(u8, dtype, "signature_delta")) {
+                    if (findJsonString(delta_json, "signature")) |sig| if (self.thinking_sigs.items.len > 0) {
+                        try self.thinking_sigs.items[self.thinking_sigs.items.len - 1].appendSlice(self.alloc, sig);
+                    };
                 } else if (std.mem.eql(u8, dtype, "input_json_delta")) {
                     if (findJsonString(delta_json, "partial_json")) |pjson| {
                         // Accumulate tool input JSON fragments
@@ -234,6 +293,21 @@ pub const StreamParser = struct {
         if (findJsonString(data, "stop_reason")) |sr| {
             self.stop_reason = protocol.StopReason.fromString(sr);
         }
+        // Cumulative: the last one is the call's total.
+        if (findJsonUint(data, "output_tokens")) |n| {
+            self.usage.output = n;
+            self.usage.reported = true;
+        }
+    }
+
+    fn handleMessageStart(self: *StreamParser, data: []const u8) void {
+        // {"type":"message_start","message":{...,"usage":{"input_tokens":N,
+        //   "cache_creation_input_tokens":N,"cache_read_input_tokens":N,...}}}
+        const input = findJsonUint(data, "input_tokens") orelse return;
+        self.usage.input = input;
+        self.usage.cache_write = findJsonUint(data, "cache_creation_input_tokens") orelse 0;
+        self.usage.cache_read = findJsonUint(data, "cache_read_input_tokens") orelse 0;
+        self.usage.reported = true;
     }
 
     fn handleError(self: *StreamParser, data: []const u8) void {
@@ -255,37 +329,39 @@ pub const StreamParser = struct {
         return "";
     }
 
+    /// A non-2xx body, for the error line and for isContextOverflow: the body's
+    /// message when it has one, else its first 500 bytes.
+    pub fn httpErrorText(self: *const StreamParser) []const u8 {
+        const body = std.mem.trim(u8, self.raw_head.items, " \t\r\n");
+        return findJsonString(body, "message") orelse body[0..@min(body.len, 500)];
+    }
+
     /// Build a Response from the accumulated stream state.
     pub fn toResponse(self: *StreamParser) !protocol.Response {
         var resp = protocol.Response.init(self.alloc);
         resp.stop_reason = self.stop_reason;
+        resp.usage = self.usage;
 
-        // Add text blocks
-        for (self.text_blocks.items) |tb| {
-            if (tb.len > 0) {
-                const text_copy = try self.alloc.dupe(u8, tb);
-                try resp.content.append(self.alloc, .{ .text = text_copy });
-            }
-        }
-
-        // Add tool_use blocks
-        for (self.tool_ids.items, 0..) |id, i| {
-            const raw_input = if (i < self.tool_inputs.items.len)
-                self.tool_inputs.items[i].items
-            else
-                "";
-            // Default to "{}" if accumulated input is empty (tool called with no args)
-            const input = if (raw_input.len == 0)
-                try self.alloc.dupe(u8, "{}")
-            else
-                try self.alloc.dupe(u8, raw_input);
-
-            try resp.content.append(self.alloc, .{ .tool_use = .{
-                .id = try self.alloc.dupe(u8, id),
-                .name = try self.alloc.dupe(u8, self.tool_names.items[i]),
-                .input_json = input,
-            } });
-        }
+        for (self.order.items) |slot| switch (slot.kind) {
+            .text => {
+                const tb = self.text_blocks.items[slot.i];
+                if (tb.len > 0) try resp.content.append(self.alloc, .{ .text = try self.alloc.dupe(u8, tb) });
+            },
+            .tool => {
+                const raw_input = self.tool_inputs.items[slot.i].items;
+                // Default to "{}" if accumulated input is empty (tool called with no args)
+                try resp.content.append(self.alloc, .{ .tool_use = .{
+                    .id = try self.alloc.dupe(u8, self.tool_ids.items[slot.i]),
+                    .name = try self.alloc.dupe(u8, self.tool_names.items[slot.i]),
+                    .input_json = try self.alloc.dupe(u8, if (raw_input.len == 0) "{}" else raw_input),
+                } });
+            },
+            .thinking => try resp.content.append(self.alloc, .{ .thinking = .{
+                .thinking = try self.alloc.dupe(u8, self.thinking_texts.items[slot.i].items),
+                .signature = try self.alloc.dupe(u8, self.thinking_sigs.items[slot.i].items),
+            } }),
+            .redacted => try resp.content.append(self.alloc, .{ .redacted_thinking = try self.alloc.dupe(u8, self.redacted.items[slot.i]) }),
+        };
 
         return resp;
     }
@@ -314,6 +390,20 @@ pub fn fieldValue(line: []const u8, comptime name: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, line, name ++ ":")) return null;
     const value = line[name.len + 1 ..];
     return if (value.len > 0 and value[0] == ' ') value[1..] else value;
+}
+
+/// The unsigned integer after `"key":`, or null when the key is missing or its
+/// value is not a number (`null`, a string).
+pub fn findJsonUint(json: []const u8, key: []const u8) ?u64 {
+    var search_buf: [128]u8 = undefined;
+    const needle = std.fmt.bufPrint(&search_buf, "\"{s}\":", .{key}) catch return null;
+    const pos = std.mem.indexOf(u8, json, needle) orelse return null;
+    var start = pos + needle.len;
+    while (start < json.len and (json[start] == ' ' or json[start] == '\t')) : (start += 1) {}
+    var end = start;
+    while (end < json.len and json[end] >= '0' and json[end] <= '9') : (end += 1) {}
+    if (end == start) return null;
+    return std.fmt.parseInt(u64, json[start..end], 10) catch null;
 }
 
 /// Extract the value of "index":N from JSON
@@ -501,6 +591,33 @@ test "field lines: event: and data: parse the same with or without the space" {
     }
 }
 
+test "usage: message_start input and cache fields, message_delta's last output count" {
+    var parser = StreamParser.init(std.testing.allocator, null);
+    defer parser.deinit();
+    try parser.feed("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":4000,\"output_tokens\":1}}}\n\n" ++
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n" ++
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":15}}\n\n");
+    var resp = try parser.toResponse();
+    defer resp.deinit();
+    try std.testing.expectEqual(protocol.Usage{ .input = 25, .output = 15, .cache_read = 4000, .cache_write = 100, .reported = true }, resp.usage);
+}
+
+test "usage: a stream without usage events leaves reported false" {
+    var parser = StreamParser.init(std.testing.allocator, null);
+    defer parser.deinit();
+    try parser.feed("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n");
+    var resp = try parser.toResponse();
+    defer resp.deinit();
+    try std.testing.expect(!resp.usage.reported);
+}
+
+test "http error body: kept even when it ends in a newline" {
+    var parser = StreamParser.init(std.testing.allocator, null);
+    defer parser.deinit();
+    try parser.feed("{\"type\":\"error\",\"error\":{\"message\":\"prompt is too long: 1 tokens > 0 maximum\"}}\n");
+    try std.testing.expect(std.mem.indexOf(u8, parser.httpErrorText(), "prompt is too long") != null);
+}
+
 // Anthropic sends overloaded_error and the like inside a 200 stream. Printed
 // and then dropped, it ended the request as a blank, successful answer, and no
 // fallback ran.
@@ -518,4 +635,55 @@ test "stream error: an error event fails the stream, and reset clears it" {
     parser.reset();
     try std.testing.expect(!parser.stream_failed);
     try std.testing.expectEqual(@as(?[]u8, null), parser.stream_error);
+}
+
+test "thinking: thinking, text and a tool call come back in stream order, signature joined" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = StreamParser.init(arena.allocator(), null);
+    defer parser.deinit();
+    try parser.feed("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Let me \"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"check.\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"EqQB\"}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Looking.\"}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"ls\",\"input\":{}}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n" ++
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n");
+    var resp = try parser.toResponse();
+    defer resp.deinit();
+    const items = resp.content.items;
+    try std.testing.expectEqual(@as(usize, 3), items.len);
+    try std.testing.expectEqualStrings("Let me check.", items[0].thinking.thinking);
+    try std.testing.expectEqualStrings("EqQB", items[0].thinking.signature);
+    try std.testing.expectEqualStrings("Looking.", items[1].text);
+    try std.testing.expectEqualStrings("ls", items[2].tool_use.name);
+}
+
+test "thinking: a tool call before text keeps its place" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = StreamParser.init(arena.allocator(), null);
+    defer parser.deinit();
+    try parser.feed("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"ls\",\"input\":{}}}\n\n" ++
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"after\"}}\n\n");
+    var resp = try parser.toResponse();
+    defer resp.deinit();
+    try std.testing.expectEqualStrings("ls", resp.content.items[0].tool_use.name);
+    try std.testing.expectEqualStrings("after", resp.content.items[1].text);
+}
+
+test "thinking: a redacted block keeps its data" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = StreamParser.init(arena.allocator(), null);
+    defer parser.deinit();
+    try parser.feed("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"ZW5jcnlwdGVk\"}}\n\n");
+    var resp = try parser.toResponse();
+    defer resp.deinit();
+    try std.testing.expectEqualStrings("ZW5jcnlwdGVk", resp.content.items[0].redacted_thinking);
 }

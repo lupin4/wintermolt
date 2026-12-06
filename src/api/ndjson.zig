@@ -29,6 +29,8 @@ pub const NdjsonParser = struct {
     /// Whether the final object reported done_reason=="length" (prompt truncated
     /// by num_ctx — the silent truncation trap that yields one-token replies)
     done_length: bool = false,
+    /// From the done:true line: prompt_eval_count and eval_count.
+    usage: protocol.Usage = .{},
     /// Accumulated tool calls (Ollama sends complete tool_calls in one NDJSON line)
     tool_calls: ArrayList(ToolCall) = .empty,
     /// The first bytes of the body as sent, for httpErrorText: an error body
@@ -95,6 +97,11 @@ pub const NdjsonParser = struct {
             std.mem.indexOf(u8, trimmed, "\"done\": true") != null)
         {
             self.done = true;
+            if (sse.findJsonUint(trimmed, "eval_count")) |out| self.usage = .{
+                .input = sse.findJsonUint(trimmed, "prompt_eval_count") orelse 0,
+                .output = out,
+                .reported = true,
+            };
         }
 
         // Check for done_reason on the final object. Ollama emits e.g.
@@ -245,6 +252,7 @@ pub const NdjsonParser = struct {
     /// Build a protocol.Response from accumulated state.
     pub fn toResponse(self: *NdjsonParser) !protocol.Response {
         var resp = protocol.Response.init(self.alloc);
+        resp.usage = self.usage;
 
         if (self.text_buf.items.len > 0) {
             const text_copy = try self.alloc.dupe(u8, self.text_buf.items);
@@ -292,3 +300,13 @@ pub const NdjsonParser = struct {
         return resp;
     }
 };
+
+test "usage: the done line's prompt and eval counts" {
+    var p = NdjsonParser.init(std.testing.allocator, null);
+    defer p.deinit();
+    try p.feed("{\"message\":{\"content\":\"ok\"},\"done\":false}\n{\"done\":true,\"prompt_eval_count\":812,\"eval_count\":40}\n");
+    var r = try p.toResponse();
+    defer r.deinit();
+    defer for (r.content.items) |b| if (b == .text) std.testing.allocator.free(b.text);
+    try std.testing.expectEqual(protocol.Usage{ .input = 812, .output = 40, .reported = true }, r.usage);
+}
