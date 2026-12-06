@@ -188,14 +188,12 @@ pub fn claudeLevel(level: ?ThinkLevel, thought_while_off: bool) ?ThinkLevel {
     return if (l == .off and thought_while_off) null else l;
 }
 
-/// max_tokens with thinking on: 64000 on 4.6 and later with an effort (they all
-/// allow 128K out); budget + 8192 on the budget form, at most 24192.
-pub fn claudeMaxTokens(base: u32, wire: ThinkingWire) u32 {
-    return switch (wire.kind) {
-        .adaptive => if (wire.effort != null) 64000 else base,
-        .budget => wire.budget_tokens + 8192,
-        .none => base,
-    };
+/// 64000 on 4.6 and later, /think set or not: they all allow 128K out, and the
+/// newer ones think unasked, which counts against max_tokens. Budget + 8192 on
+/// the budget form, at most 24192.
+pub fn claudeMaxTokens(model: []const u8, base: u32, wire: ThinkingWire) u32 {
+    if (claudeThinkForm(model) == .adaptive) return 64000;
+    return if (wire.kind == .budget) wire.budget_tokens + 8192 else base;
 }
 
 /// Token counts a backend reported for one call.
@@ -562,7 +560,7 @@ test "claudeThinkForm: budget only for the listed older ids" {
 fn thinkBody(model: []const u8, wire: ThinkingWire) ![]u8 {
     var msg = try Message.initUser(std.testing.allocator, "hi");
     defer msg.deinit(std.testing.allocator);
-    return serializeRequest(std.testing.allocator, model, "", &.{msg}, &.{}, claudeMaxTokens(8192, wire), wire);
+    return serializeRequest(std.testing.allocator, model, "", &.{msg}, &.{}, claudeMaxTokens(model, 8192, wire), wire);
 }
 
 fn contains(hay: []const u8, needle: []const u8) bool {
@@ -571,7 +569,7 @@ fn contains(hay: []const u8, needle: []const u8) bool {
 
 test "/think wire: adaptive carries effort, block_binding and 64000; budget never carries block_binding" {
     const a = claudeThinking("claude-sonnet-4-6", .high, false);
-    try std.testing.expectEqual(@as(u32, 64000), claudeMaxTokens(8192, a));
+    try std.testing.expectEqual(@as(u32, 64000), claudeMaxTokens("claude-sonnet-4-6", 8192, a));
     const a_body = try thinkBody("claude-sonnet-4-6", a);
     defer std.testing.allocator.free(a_body);
     try std.testing.expect(contains(a_body, ",\"thinking\":{\"type\":\"adaptive\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}"));
@@ -579,7 +577,7 @@ test "/think wire: adaptive carries effort, block_binding and 64000; budget neve
     try std.testing.expect(contains(a_body, "\"max_tokens\":64000"));
 
     const b = claudeThinking("claude-sonnet-4-20250514", .medium, false);
-    try std.testing.expectEqual(@as(u32, 16384), claudeMaxTokens(8192, b));
+    try std.testing.expectEqual(@as(u32, 16384), claudeMaxTokens("claude-sonnet-4-20250514", 8192, b));
     const b_body = try thinkBody("claude-sonnet-4-20250514", b);
     defer std.testing.allocator.free(b_body);
     try std.testing.expect(contains(b_body, ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8192}"));
@@ -587,13 +585,12 @@ test "/think wire: adaptive carries effort, block_binding and 64000; budget neve
 
     const m = claudeThinking("claude-opus-4-1", .max, false);
     try std.testing.expectEqual(@as(u32, 16000), m.budget_tokens);
-    try std.testing.expectEqual(@as(u32, 24192), claudeMaxTokens(8192, m));
+    try std.testing.expectEqual(@as(u32, 24192), claudeMaxTokens("claude-opus-4-1", 8192, m));
 }
 
 test "/think wire: unset with thinking in history still sends adaptive and block_binding" {
     const w = claudeThinking("claude-opus-5-5", null, true);
     try std.testing.expect(w.kind == .adaptive and w.effort == null);
-    try std.testing.expectEqual(@as(u32, 8192), claudeMaxTokens(8192, w));
     const body = try thinkBody("claude-opus-5-5", w);
     defer std.testing.allocator.free(body);
     try std.testing.expect(contains(body, "block_binding") and !contains(body, "output_config"));
@@ -603,6 +600,9 @@ test "/think wire: unset with thinking in history still sends adaptive and block
     const none_body = try thinkBody("claude-opus-5-5", none);
     defer std.testing.allocator.free(none_body);
     try std.testing.expect(!contains(none_body, "\"thinking\""));
+    // These models think unasked, so both bodies leave room for it.
+    try std.testing.expect(contains(body, "\"max_tokens\":64000"));
+    try std.testing.expect(contains(none_body, "\"max_tokens\":64000"));
     // off is off, history or not (spec §5).
     try std.testing.expect(claudeThinking("claude-opus-5-5", .off, true).kind == .none);
 }

@@ -130,6 +130,11 @@ pub const CONFIG_VERSION: u32 = 1;
 /// still win over this.
 pub const default_local_model = "qwen3:8b";
 
+/// `/model claude` with no model named. Anthropic retires models: check
+/// platform.claude.com/docs/en/about-claude/model-deprecations. This one is
+/// served until at least 2027-09-28.
+pub const default_claude_model = "claude-sonnet-5-5";
+
 /// Tool-loop budget for one turn: WINTERMOLT_MAX_ITERATIONS as a positive
 /// integer, or 25 when unset, malformed, or zero. Pulled out of load() so the
 /// decision is unit-testable without the file I/O load() performs.

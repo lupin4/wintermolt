@@ -107,7 +107,7 @@ pub const Client = struct {
             system_prompt,
             messages,
             tools,
-            protocol.claudeMaxTokens(self.max_tokens, wire),
+            protocol.claudeMaxTokens(self.model, self.max_tokens, wire),
             wire,
         );
         defer self.alloc.free(body);

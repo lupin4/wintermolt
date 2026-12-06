@@ -8,7 +8,7 @@ are supported. The default is Ollama (local, no API key).
 | Backend  | Default model              | Auth                    | Notes                                          |
 | :------- | :------------------------- | :---------------------- | :--------------------------------------------- |
 | `ollama` | `qwen3:8b`                 | None — local            | Requires `ollama serve` on `WINTERMOLT_OLLAMA_URL` (default `http://localhost:11434`). |
-| `claude` | `claude-sonnet-4-20250514` | `ANTHROPIC_API_KEY`     | Anthropic Messages API.                        |
+| `claude` | `claude-sonnet-5-5`        | `ANTHROPIC_API_KEY`     | Anthropic Messages API.                        |
 | `openai` | `gpt-4o-mini`              | `OPENAI_API_KEY`        | Chat Completions API at `WINTERMOLT_OPENAI_URL` (default `https://api.openai.com/v1/chat/completions`) — any OpenAI-compatible server works. |
 | `deepseek` | `deepseek-chat`          | `DEEPSEEK_API_KEY`      | OpenAI-compatible endpoint.                    |
 | `qwen`   | `qwen-plus`                | `QWEN_API_KEY`          | Alibaba DashScope OpenAI-compatible endpoint.  |
@@ -22,7 +22,7 @@ Inside the REPL:
 
 ```
 > /model claude
-> /model claude claude-opus-4-20250514
+> /model claude claude-opus-5-5
 > /model ollama qwen3:14b
 ```
 

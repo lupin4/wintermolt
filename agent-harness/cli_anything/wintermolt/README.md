@@ -21,7 +21,7 @@ cli-anything-wintermolt --json agent run "Explain this code"
 ```bash
 cli-anything-wintermolt config show
 cli-anything-wintermolt config get ANTHROPIC_API_KEY
-cli-anything-wintermolt config set WINTERMOLT_MODEL claude-sonnet-4-20250514
+cli-anything-wintermolt config set WINTERMOLT_MODEL claude-sonnet-5-5
 cli-anything-wintermolt config backend
 ```
 

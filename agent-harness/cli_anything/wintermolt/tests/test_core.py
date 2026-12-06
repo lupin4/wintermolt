@@ -20,7 +20,7 @@ class TestConfig:
         env_file = tmp_path / ".env"
         env_file.write_text(
             'ANTHROPIC_API_KEY=sk-ant-test123\n'
-            'WINTERMOLT_MODEL=claude-sonnet-4-20250514\n'
+            'WINTERMOLT_MODEL=claude-sonnet-5-5\n'
             '# comment line\n'
             '\n'
             'OLLAMA_HOST=http://localhost:11434\n'
@@ -32,7 +32,7 @@ class TestConfig:
 
             data = load_env_file()
             assert data["ANTHROPIC_API_KEY"] == "sk-ant-test123"
-            assert data["WINTERMOLT_MODEL"] == "claude-sonnet-4-20250514"
+            assert data["WINTERMOLT_MODEL"] == "claude-sonnet-5-5"
             assert data["OLLAMA_HOST"] == "http://localhost:11434"
             assert len(data) == 3  # comment and blank skipped
 

@@ -110,7 +110,7 @@ def list_config() -> dict:
 
 def get_active_backend() -> dict:
     """Determine which backend is currently active based on config."""
-    model = get_config("WINTERMOLT_MODEL") or "claude-sonnet-4-20250514"
+    model = get_config("WINTERMOLT_MODEL") or "claude-sonnet-5-5"
 
     for name, info in BACKEND_MAP.items():
         if info["key_var"] and get_config(info["key_var"]):
