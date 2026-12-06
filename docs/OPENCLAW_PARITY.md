@@ -3,7 +3,7 @@
 What [OpenClaw](https://docs.openclaw.ai) does that wintermolt does not, and the
 order we close it. Statuses come from reading wintermolt's code on 2026-11-03,
 not from its README; OpenClaw's side from docs.openclaw.ai the same day.
-Step 2's rows were updated on 2026-11-04.
+Step 2's rows were updated on 2026-11-04, step 3's on 2026-12-06.
 
 **Have** = works as OpenClaw's does. **Part** = exists, with the gap named.
 **No** = absent. **Out** = not planned for wintermolt (Wintermute or a
@@ -37,7 +37,7 @@ companion app is the place, or OpenClaw itself retired it).
 | Multi-agent routing by binding | `/route` bindings, agent pool | Have | |
 | `requireMention`, `/activation mention\|always` | `WINTERMOLT_CHAT_REQUIRE_MENTION`, global, startup only | Part | 2 |
 | Queue while busy: `/queue`, `/followup`, `/steer` | followup only: messages wait (20 at most) and are answered in order; no `/queue`, steer or collect | Part | 2 |
-| Slash commands from a chat message | `/stop`, `/new`, `/reset`, `/status`, `/help`, `/approve`; any other text goes to the model | Part | 2 |
+| Slash commands from a chat message | `/stop`, `/new`, `/reset`, `/status`, `/usage`, `/context`, `/think`, `/help`, `/approve`; any other text goes to the model | Part | 2 |
 | Typing indicators | none | No | 5 |
 | Inbound media, voice-note transcription | attachments parsed, never read | No | 5 |
 | DM pairing, allowlists | pairing codes, `WINTERMOLT_CHAT_*` policies | Have | |
@@ -72,8 +72,8 @@ step 5.
 | `/new`, `/reset` | `/new` = `/clear` | Have | |
 | `/compact` summarizes the conversation | drops the oldest messages | Part | 3 |
 | `/stop` | `/stop` (full-screen view, chat), Esc (full-screen view, web page), Ctrl+C (plain REPL, `-e`) | Have | 2 |
-| `/status`, `/usage`, `/context` | `/stats` with a characters/3 estimate | No | 3 |
-| `/think`, `/reasoning`, `/verbose` | none | No | 3 |
+| `/status`, `/usage`, `/context` | `/status` (`/stats` too), `/usage [session\|today\|week\|all]`, `/context`, in the terminal, web page and chat; one SQLite row per model call | Have | 3 |
+| `/think`, `/reasoning`, `/verbose` | `/think off\|low\|medium\|high\|xhigh\|max` on Claude (adaptive or budget), OpenAI-compatible (`reasoning_effort`) and Ollama; no `/reasoning`, `/verbose` | Part | 3 |
 | `/elevated`, `/exec`, `/approve` | `WINTERMOLT_BASH_APPROVAL=ask`: `/approve` in chat, y/a/n in the terminal, buttons on the web page; no `/elevated`, `/exec` | Part | 2 |
 | `/model`, `/models` | `/model` | Part | 3 |
 | `/skill <name> [input]` | `/skill [name] [input]` | Have | 1 |
@@ -106,7 +106,8 @@ step 5.
 |---|---|---|---|
 | Failover, auth-profile rotation | fixed chain: vision, primary, Ollama, OpenAI | Part | 3 |
 | Model aliases | none | No | 3 |
-| Usage and cost per response | none parsed | No | 3 |
+| Usage and cost per response | tokens from every backend, cache reads and writes from Claude, OpenAI and DeepSeek; cost at Anthropic list prices; other APIs unpriced | Part | 3 |
+| Prompt caching (Anthropic) | tools, a long system prompt and the history's last block marked; the tool list grows within a conversation instead of changing per message | Have | 3 |
 | Docker sandbox for non-main sessions | `WINTERMOLT_SANDBOX` for bash; falls back to the host if Docker fails | Part | 2 |
 | OAuth subscriptions | API keys | Out | |
 

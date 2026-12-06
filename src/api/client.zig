@@ -69,6 +69,11 @@ pub const Client = struct {
     model: []const u8,
     api_url: []const u8,
     max_tokens: u32,
+    /// /think; null leaves the model to its default.
+    think: ?protocol.ThinkLevel = null,
+    /// Set by the loop once this model answered with thinking under /think
+    /// off (protocol.claudeLevel).
+    thought_while_off: bool = false,
 
     pub fn init(
         alloc: Allocator,
@@ -95,13 +100,15 @@ pub const Client = struct {
         text_cb: ?sse.TextCallback,
     ) !protocol.Response {
         // Serialize request body
+        const wire = protocol.claudeThinking(self.model, protocol.claudeLevel(self.think, self.thought_while_off), protocol.hasThinking(messages));
         const body = try protocol.serializeRequest(
             self.alloc,
             self.model,
             system_prompt,
             messages,
             tools,
-            self.max_tokens,
+            protocol.claudeMaxTokens(self.max_tokens, wire),
+            wire,
         );
         defer self.alloc.free(body);
 
@@ -127,6 +134,8 @@ pub const Client = struct {
 
         headers = curl_slist_append(headers, "Content-Type: application/json");
         headers = curl_slist_append(headers, "anthropic-version: 2023-06-01");
+        // block_binding (inside adaptive thinking) needs this beta.
+        if (wire.kind == .adaptive) headers = curl_slist_append(headers, "anthropic-beta: thinking-binding-controls-2026-08-01");
 
         // API key header
         var key_header_buf: [512]u8 = undefined;
@@ -185,17 +194,17 @@ pub const Client = struct {
                 continue;
             }
 
-            // Print error details from response body (parser captured it as raw text)
             const stderr = stdio.stderr();
-            const error_body = parser.getAccumulatedText();
-            if (error_body.len > 0) {
-                stderr.print("\n[HTTP {d}] {s}\n", .{ http_code, error_body[0..@min(error_body.len, 500)] }) catch {};
+            const error_text = parser.httpErrorText();
+            if (error_text.len > 0) {
+                stderr.print("\n[HTTP {d}] {s}\n", .{ http_code, error_text }) catch {};
             } else {
                 stderr.print("\n[HTTP {d}] API request failed\n", .{http_code}) catch {};
             }
 
-            // Context overflow: prompt too large (400 or 413)
-            if (http_code == 400 or http_code == 413) return error.ContextOverflow;
+            // Only a prompt that does not fit is compacted and resent; any
+            // other refusal goes to the fallback chain.
+            if (protocol.isContextOverflow(http_code, parser.raw_head.items)) return error.ContextOverflow;
 
             // Rate limit exhausted retries — return specific error so fallback
             // chain can prioritize local models (zero rate limits)
@@ -215,7 +224,10 @@ pub const Client = struct {
         }
 
         // Build response from accumulated parser state
-        return parser.toResponse();
+        var resp = try parser.toResponse();
+        resp.backend = "claude";
+        resp.model = self.model;
+        return resp;
     }
 };
 

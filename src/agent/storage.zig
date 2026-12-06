@@ -20,6 +20,7 @@ const compat = @import("../compat.zig");
 const Allocator = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const protocol = @import("../api/protocol.zig");
+const usage = @import("usage.zig");
 
 // ---------------------------------------------------------------------------
 // SQLite3 extern declarations (same pattern as client.zig for libcurl)
@@ -29,6 +30,7 @@ const sqlite3 = opaque {};
 const sqlite3_stmt = opaque {};
 
 extern fn sqlite3_open(filename: [*:0]const u8, ppDb: *?*sqlite3) c_int;
+extern fn sqlite3_open_v2(filename: [*:0]const u8, ppDb: *?*sqlite3, flags: c_int, zVfs: ?[*:0]const u8) c_int;
 extern fn sqlite3_close(db: *sqlite3) c_int;
 extern fn sqlite3_exec(
     db: *sqlite3,
@@ -65,6 +67,7 @@ extern fn sqlite3_errmsg(db: *sqlite3) [*:0]const u8;
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
+const SQLITE_OPEN_READONLY: c_int = 0x1;
 // SQLITE_TRANSIENT tells sqlite to make its own copy of bound text
 const SQLITE_TRANSIENT: isize = -1;
 
@@ -117,26 +120,43 @@ pub const Storage = struct {
     /// to null storage (memory-only mode).
     pub fn init(alloc: Allocator) !Storage {
         const db_path = try getDbPath(alloc);
-        errdefer alloc.free(db_path);
+        defer alloc.free(db_path);
+        return initAt(alloc, db_path);
+    }
 
-        const path_z = try alloc.dupeZ(u8, db_path);
+    /// Open (or create) the history database at `path`.
+    pub fn initAt(alloc: Allocator, path: []const u8) !Storage {
+        var self = try openAt(alloc, path, null);
+        errdefer self.deinit();
+        try self.runMigrations();
+        return self;
+    }
+
+    /// A read-only connection to the default database, for a thread that only
+    /// reads (the chat reader answering /usage). Runs no migrations.
+    pub fn openReadOnly(alloc: Allocator) !Storage {
+        const db_path = try getDbPath(alloc);
+        defer alloc.free(db_path);
+        return openReadOnlyAt(alloc, db_path);
+    }
+
+    pub fn openReadOnlyAt(alloc: Allocator, path: []const u8) !Storage {
+        return openAt(alloc, path, SQLITE_OPEN_READONLY);
+    }
+
+    fn openAt(alloc: Allocator, path: []const u8, flags: ?c_int) !Storage {
+        const db_path = try alloc.dupe(u8, path);
+        errdefer alloc.free(db_path);
+        const path_z = try alloc.dupeZ(u8, path);
         defer alloc.free(path_z);
 
         var db: ?*sqlite3 = null;
-        const rc = sqlite3_open(path_z.ptr, &db);
+        const rc = if (flags) |f| sqlite3_open_v2(path_z.ptr, &db, f, null) else sqlite3_open(path_z.ptr, &db);
         if (rc != SQLITE_OK or db == null) {
             if (db) |d| _ = sqlite3_close(d);
             return error.SqliteOpenFailed;
         }
-
-        var self = Storage{
-            .alloc = alloc,
-            .db = db.?,
-            .db_path = db_path,
-        };
-
-        try self.runMigrations();
-        return self;
+        return .{ .alloc = alloc, .db = db.?, .db_path = db_path };
     }
 
     pub fn deinit(self: *Storage) void {
@@ -223,6 +243,80 @@ pub const Storage = struct {
         _ = sqlite3_bind_int64(update_stmt, 1, now);
         self.bindText(update_stmt, 2, conv_id) catch return;
         _ = sqlite3_step(update_stmt);
+    }
+
+    /// Record one model call.
+    pub fn saveUsage(self: *Storage, row: usage.Row) !void {
+        const sql =
+            "INSERT INTO usage (created_at, conversation_id, session_key, backend, model, " ++
+            "input_tokens, output_tokens, cache_read, cache_write, reported, cost_micros) " ++
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);";
+        const stmt = try self.prepare(sql);
+        defer _ = sqlite3_finalize(stmt);
+
+        _ = sqlite3_bind_int64(stmt, 1, row.created_at);
+        if (row.conversation_id) |c| try self.bindText(stmt, 2, c) else _ = sqlite3_bind_null(stmt, 2);
+        try self.bindText(stmt, 3, row.session_key);
+        try self.bindText(stmt, 4, row.backend);
+        try self.bindText(stmt, 5, row.model);
+        _ = sqlite3_bind_int64(stmt, 6, @intCast(row.u.input));
+        _ = sqlite3_bind_int64(stmt, 7, @intCast(row.u.output));
+        _ = sqlite3_bind_int64(stmt, 8, @intCast(row.u.cache_read));
+        _ = sqlite3_bind_int64(stmt, 9, @intCast(row.u.cache_write));
+        _ = sqlite3_bind_int64(stmt, 10, @intFromBool(row.u.reported));
+        if (row.cost_micros) |c| _ = sqlite3_bind_int64(stmt, 11, @intCast(c)) else _ = sqlite3_bind_null(stmt, 11);
+
+        if (sqlite3_step(stmt) != SQLITE_DONE) return error.SqliteStepFailed;
+    }
+
+    /// Usage since `since` (unix seconds), one entry per backend and model,
+    /// most expensive first. Free with freeModelTotals.
+    pub fn sumUsage(self: *Storage, alloc: Allocator, since: i64, filter: usage.Filter) ![]usage.ModelTotals {
+        const head =
+            "SELECT backend, model, COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(cache_read), " ++
+            "SUM(cache_write), SUM(COALESCE(cost_micros, 0)), SUM(cost_micros IS NULL), SUM(reported = 0) " ++
+            "FROM usage WHERE created_at >= ?1";
+        const tail = " GROUP BY backend, model ORDER BY 8 DESC, 3 DESC;";
+        const stmt = try self.prepare(switch (filter) {
+            .all => head ++ tail,
+            .conversation => head ++ " AND conversation_id = ?2" ++ tail,
+            .session_key => head ++ " AND session_key = ?2" ++ tail,
+        });
+        defer _ = sqlite3_finalize(stmt);
+        _ = sqlite3_bind_int64(stmt, 1, since);
+        switch (filter) {
+            .all => {},
+            .conversation, .session_key => |v| try self.bindText(stmt, 2, v),
+        }
+
+        var out: ArrayList(usage.ModelTotals) = .empty;
+        errdefer freeModelTotals(alloc, out.items);
+        defer out.deinit(alloc);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const col = struct {
+                fn n(st: *sqlite3_stmt, i: c_int) u64 {
+                    return @intCast(@max(sqlite3_column_int64(st, i), 0));
+                }
+                fn text(a: Allocator, st: *sqlite3_stmt, i: c_int) ![]u8 {
+                    return a.dupe(u8, if (sqlite3_column_text(st, i)) |p| std.mem.span(p) else "");
+                }
+            };
+            const backend = try col.text(alloc, stmt, 0);
+            errdefer alloc.free(backend);
+            const model = try col.text(alloc, stmt, 1);
+            errdefer alloc.free(model);
+            try out.append(alloc, .{ .backend = backend, .model = model, .t = .{
+                .calls = col.n(stmt, 2),
+                .input = col.n(stmt, 3),
+                .output = col.n(stmt, 4),
+                .cache_read = col.n(stmt, 5),
+                .cache_write = col.n(stmt, 6),
+                .cost_micros = col.n(stmt, 7),
+                .unpriced_calls = col.n(stmt, 8),
+                .estimated_calls = col.n(stmt, 9),
+            } });
+        }
+        return out.toOwnedSlice(alloc);
     }
 
     /// Set the conversation title (first user message, truncated to 80 chars).
@@ -598,6 +692,23 @@ pub const Storage = struct {
             "CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(updated_at DESC);" ++
             "CREATE INDEX IF NOT EXISTS idx_conv_platform ON conversations(platform, user_id);" ++
             "CREATE INDEX IF NOT EXISTS idx_conv_agent ON conversations(agent_id, updated_at DESC);" ++
+            // One row per model call (/usage). cost_micros: millionths of a
+            // dollar, null when the model has no price; reported 0: estimated.
+            "CREATE TABLE IF NOT EXISTS usage (" ++
+            "  id              INTEGER PRIMARY KEY AUTOINCREMENT," ++
+            "  created_at      INTEGER NOT NULL," ++
+            "  conversation_id TEXT," ++
+            "  session_key     TEXT NOT NULL," ++
+            "  backend         TEXT NOT NULL," ++
+            "  model           TEXT NOT NULL," ++
+            "  input_tokens    INTEGER NOT NULL," ++
+            "  output_tokens   INTEGER NOT NULL," ++
+            "  cache_read      INTEGER NOT NULL," ++
+            "  cache_write     INTEGER NOT NULL," ++
+            "  reported        INTEGER NOT NULL," ++
+            "  cost_micros     INTEGER" ++
+            ");" ++
+            "CREATE INDEX IF NOT EXISTS idx_usage_time ON usage(created_at);" ++
             "PRAGMA user_version = 1;";
 
         var errmsg: ?[*:0]u8 = null;
@@ -640,6 +751,14 @@ pub const Storage = struct {
         return self.alloc.dupe(u8, "");
     }
 };
+
+pub fn freeModelTotals(alloc: Allocator, items: []usage.ModelTotals) void {
+    for (items) |m| {
+        alloc.free(m.backend);
+        alloc.free(m.model);
+    }
+    alloc.free(items);
+}
 
 // ---------------------------------------------------------------------------
 // Standalone helpers
@@ -694,8 +813,12 @@ fn serializeContentBlocks(alloc: Allocator, blocks: []const protocol.ContentBloc
     const w = &buf.writer;
 
     try w.writeByte('[');
-    for (blocks, 0..) |block, i| {
-        if (i > 0) try w.writeByte(',');
+    var written: usize = 0;
+    for (blocks) |block| {
+        // Thinking stays in memory: never stored, never matched by history search.
+        if (block == .thinking or block == .redacted_thinking) continue;
+        if (written > 0) try w.writeByte(',');
+        written += 1;
         switch (block) {
             .text => |text| {
                 try w.writeAll("{\"type\":\"text\",\"text\":");
@@ -726,6 +849,7 @@ fn serializeContentBlocks(alloc: Allocator, blocks: []const protocol.ContentBloc
                 // Store a placeholder instead.
                 try w.writeAll("{\"type\":\"image\",\"text\":\"[image frame]\"}");
             },
+            .thinking, .redacted_thinking => unreachable, // skipped above
         }
     }
     try w.writeByte(']');

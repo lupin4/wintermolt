@@ -21,6 +21,7 @@ const std = @import("std");
 const fsio = @import("../fsio.zig");
 const stdio = @import("../stdio.zig");
 const compat = @import("../compat.zig");
+const usage = @import("usage.zig");
 const Allocator = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 
@@ -65,6 +66,9 @@ pub const SubagentManager = struct {
     max_concurrent: u8,
     active_count: u8,
     spawn_fn: ?SpawnFn,
+    /// The spawning agent's conversation, session and think level: a child's
+    /// calls are billed there. Set by the loop each turn.
+    parent: usage.Context = .{},
 
     pub fn init(alloc: Allocator) SubagentManager {
         const max_depth_str = compat.getenv("WINTERMOLT_SUBAGENT_MAX_DEPTH") orelse "3";

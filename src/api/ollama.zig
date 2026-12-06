@@ -201,7 +201,10 @@ pub const OllamaClient = struct {
             return error.HttpError;
         }
 
-        return parser.toResponse();
+        var resp = try parser.toResponse();
+        resp.backend = "ollama";
+        resp.model = self.model;
+        return resp;
     }
 
     /// Retry without tools — filters out tool_use/tool_result messages from
