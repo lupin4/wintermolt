@@ -163,8 +163,14 @@ pub fn serializeRequest(
     try w.writeAll("\",\"max_tokens\":");
     try w.print("{d}", .{max_tokens});
 
-    // System prompt
-    if (system_prompt.len > 0) {
+    // System prompt. Long, it goes as one cacheable block: with the tools
+    // before it, the whole stable prefix is read at the cache rate on the next
+    // call. Short, it stays a string; it would be under the cache minimum.
+    if (system_prompt.len > 2048) {
+        try w.writeAll(",\"system\":[{\"type\":\"text\",\"text\":\"");
+        try writeJsonString(w, system_prompt);
+        try w.writeAll("\",\"cache_control\":{\"type\":\"ephemeral\"}}]");
+    } else if (system_prompt.len > 0) {
         try w.writeAll(",\"system\":\"");
         try writeJsonString(w, system_prompt);
         try w.writeByte('"');
@@ -177,7 +183,7 @@ pub fn serializeRequest(
     try w.writeAll(",\"messages\":[");
     for (messages, 0..) |msg, mi| {
         if (mi > 0) try w.writeByte(',');
-        try serializeMessage(w, msg);
+        try serializeMessage(w, msg, mi == messages.len - 1);
     }
     try w.writeByte(']');
 
@@ -192,6 +198,8 @@ pub fn serializeRequest(
             try writeJsonString(w, tool.description);
             try w.writeAll("\",\"input_schema\":");
             try w.writeAll(tool.input_schema_json);
+            // The last tool caches the whole tool list.
+            if (ti == tools.len - 1) try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}");
             try w.writeByte('}');
         }
         try w.writeByte(']');
@@ -202,7 +210,10 @@ pub fn serializeRequest(
     return buf.toOwnedSlice();
 }
 
-fn serializeMessage(w: anytype, msg: Message) !void {
+/// `cache_tail` puts the history's prompt-cache breakpoint on the message's
+/// last block: the next request reads everything up to it at the cache rate.
+/// Each block below leaves its object open; the loop closes it.
+fn serializeMessage(w: anytype, msg: Message, cache_tail: bool) !void {
     try w.writeAll("{\"role\":\"");
     try w.writeAll(msg.role.toString());
     try w.writeAll("\",\"content\":[");
@@ -213,7 +224,7 @@ fn serializeMessage(w: anytype, msg: Message) !void {
             .text => |text| {
                 try w.writeAll("{\"type\":\"text\",\"text\":\"");
                 try writeJsonString(w, text);
-                try w.writeAll("\"}");
+                try w.writeByte('"');
             },
             .tool_use => |tu| {
                 try w.writeAll("{\"type\":\"tool_use\",\"id\":\"");
@@ -222,7 +233,6 @@ fn serializeMessage(w: anytype, msg: Message) !void {
                 try writeJsonString(w, tu.name);
                 try w.writeAll("\",\"input\":");
                 try w.writeAll(tu.input_json);
-                try w.writeByte('}');
             },
             .tool_result => |tr| {
                 try w.writeAll("{\"type\":\"tool_result\",\"tool_use_id\":\"");
@@ -260,16 +270,19 @@ fn serializeMessage(w: anytype, msg: Message) !void {
                 if (tr.is_error) {
                     try w.writeAll(",\"is_error\":true");
                 }
-                try w.writeByte('}');
             },
             .image => |img| {
                 try w.writeAll("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"");
                 try writeJsonString(w, img.media_type);
                 try w.writeAll("\",\"data\":\"");
                 try w.writeAll(img.data); // base64 is JSON-safe
-                try w.writeAll("\"}}");
+                try w.writeAll("\"}");
             },
         }
+        if (cache_tail and bi == msg.content.items.len - 1) {
+            try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}");
+        }
+        try w.writeByte('}');
     }
 
     try w.writeAll("]}");
@@ -318,6 +331,64 @@ test "isContextOverflow: 413, or a 400 that says the prompt is too long" {
     try std.testing.expect(!isContextOverflow(500, "prompt is too long"));
 }
 
+test "prompt caching: the last block of the last message carries the history breakpoint" {
+    const alloc = std.testing.allocator;
+    var first = try Message.initUser(alloc, "first");
+    defer first.deinit(alloc);
+    var reply = Message{ .role = .assistant };
+    defer reply.deinit(alloc);
+    try reply.content.append(alloc, .{ .tool_use = .{ .id = "t1", .name = "ls", .input_json = "{}" } });
+    var result = Message{ .role = .user };
+    defer result.deinit(alloc);
+    try result.content.append(alloc, .{ .text = "note" });
+    try result.content.append(alloc, .{ .tool_result = .{ .tool_use_id = "t1", .content = "a b" } });
+
+    const body = try serializeRequest(alloc, "m", "", &.{ first, reply, result }, &.{}, 64);
+    defer alloc.free(body);
+    // Short system prompt and no tools: the history breakpoint is the only one.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "cache_control"));
+    try std.testing.expect(std.mem.indexOf(u8, body, "{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"a b\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]") != null);
+}
+
+test "prompt caching: a text or image block at the end takes the breakpoint too" {
+    const alloc = std.testing.allocator;
+    var text = try Message.initUser(alloc, "hi");
+    defer text.deinit(alloc);
+    const t_body = try serializeRequest(alloc, "m", "", &.{text}, &.{}, 64);
+    defer alloc.free(t_body);
+    try std.testing.expect(std.mem.endsWith(u8, t_body, "{\"type\":\"text\",\"text\":\"hi\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}"));
+
+    var img = Message{ .role = .user };
+    defer img.deinit(alloc);
+    try img.content.append(alloc, .{ .image = .{ .media_type = "image/png", .data = "iVBO" } });
+    const i_body = try serializeRequest(alloc, "m", "", &.{img}, &.{}, 64);
+    defer alloc.free(i_body);
+    try std.testing.expect(std.mem.indexOf(u8, i_body, "\"data\":\"iVBO\"},\"cache_control\":{\"type\":\"ephemeral\"}}]}]") != null);
+}
+
+test "prompt caching: a long system prompt and the last tool each carry a breakpoint" {
+    const alloc = std.testing.allocator;
+    var msg = try Message.initUser(alloc, "hi");
+    defer msg.deinit(alloc);
+    const long = "s" ** 2049;
+    const tools = [_]ToolDefinition{ .{ .name = "a", .description = "", .input_schema_json = "{}" }, .{ .name = "b", .description = "", .input_schema_json = "{}" } };
+    const body = try serializeRequest(alloc, "m", long, &.{msg}, &tools, 64);
+    defer alloc.free(body);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, "cache_control"));
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"system\":[{\"type\":\"text\",\"text\":\"" ++ long ++ "\",\"cache_control\":{\"type\":\"ephemeral\"}}]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "{\"name\":\"b\",\"description\":\"\",\"input_schema\":{},\"cache_control\":{\"type\":\"ephemeral\"}}]") != null);
+}
+
+test "prompt caching: a short system prompt stays a plain string" {
+    const alloc = std.testing.allocator;
+    var msg = try Message.initUser(alloc, "hi");
+    defer msg.deinit(alloc);
+    const body = try serializeRequest(alloc, "m", "be brief", &.{msg}, &.{}, 64);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, ",\"system\":\"be brief\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "cache_control"));
+}
+
 test "claude request: a user image goes as a base64 image block before the text" {
     const alloc = std.testing.allocator;
     var msg = Message{ .role = .user };
@@ -327,7 +398,7 @@ test "claude request: a user image goes as a base64 image block before the text"
 
     const body = try serializeRequest(alloc, "m", "", &.{msg}, &.{}, 64);
     defer alloc.free(body);
-    const want = "[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}},{\"type\":\"text\",\"text\":\"what is this?\"}]";
+    const want = "[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}},{\"type\":\"text\",\"text\":\"what is this?\",\"cache_control\":{\"type\":\"ephemeral\"}}]";
     try std.testing.expect(std.mem.indexOf(u8, body, want) != null);
 }
 
