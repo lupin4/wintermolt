@@ -42,19 +42,36 @@ pub const History = struct {
         if (self.messages.items.len <= 4) return;
         const target = self.max_tokens * 2 / 5; // compact to 40% of budget
         while (self.approx_tokens > target and self.messages.items.len > 4) {
-            var msg = self.messages.orderedRemove(0);
-            for (msg.content.items) |block| {
-                switch (block) {
-                    .text => |t| self.approx_tokens -|= t.len / 3,
-                    .tool_use => |tu| self.approx_tokens -|= (tu.input_json.len + tu.name.len) / 3,
-                    .tool_result => |tr| self.approx_tokens -|= tr.content.len / 3,
-                    .image => self.approx_tokens -|= 1600,
-                    .thinking => |t| self.approx_tokens -|= (t.thinking.len + t.signature.len) / 3,
-                    .redacted_thinking => |d| self.approx_tokens -|= d.len / 3,
-                }
-            }
-            msg.deinit(self.alloc);
+            self.forget(self.messages.orderedRemove(0));
         }
+    }
+
+    /// Drop the newest turn: back to and including the user's own message, with
+    /// any tool rounds after it.
+    pub fn dropLastTurn(self: *History) void {
+        while (self.messages.pop()) |msg| {
+            const typed = msg.role == .user and for (msg.content.items) |b| {
+                if (b == .tool_result) break false;
+            } else true;
+            self.forget(msg);
+            if (typed) return;
+        }
+    }
+
+    /// Free a message already taken off the list, and its share of the estimate.
+    fn forget(self: *History, removed: protocol.Message) void {
+        var msg = removed;
+        for (msg.content.items) |block| {
+            switch (block) {
+                .text => |t| self.approx_tokens -|= t.len / 3,
+                .tool_use => |tu| self.approx_tokens -|= (tu.input_json.len + tu.name.len) / 3,
+                .tool_result => |tr| self.approx_tokens -|= tr.content.len / 3,
+                .image => self.approx_tokens -|= 1600,
+                .thinking => |t| self.approx_tokens -|= (t.thinking.len + t.signature.len) / 3,
+                .redacted_thinking => |d| self.approx_tokens -|= d.len / 3,
+            }
+        }
+        msg.deinit(self.alloc);
     }
 
     pub fn deinit(self: *History) void {
@@ -260,18 +277,30 @@ pub const History = struct {
         // Drop messages from the front until under 75% of threshold
         const target = threshold * 3 / 4;
         while (self.approx_tokens > target and self.messages.items.len > 4) {
-            var msg = self.messages.orderedRemove(0);
-            for (msg.content.items) |block| {
-                switch (block) {
-                    .text => |t| self.approx_tokens -|= t.len / 3,
-                    .tool_use => |tu| self.approx_tokens -|= (tu.input_json.len + tu.name.len) / 3,
-                    .tool_result => |tr| self.approx_tokens -|= tr.content.len / 3,
-                    .image => self.approx_tokens -|= 1600,
-                    .thinking => |t| self.approx_tokens -|= (t.thinking.len + t.signature.len) / 3,
-                    .redacted_thinking => |d| self.approx_tokens -|= d.len / 3,
-                }
-            }
-            msg.deinit(self.alloc);
+            self.forget(self.messages.orderedRemove(0));
         }
     }
 };
+
+test "dropLastTurn: the message and its tool rounds go, earlier turns stay" {
+    const alloc = std.testing.allocator;
+    var h = History.init(alloc);
+    defer h.deinit();
+    try h.addUserMessage("first question");
+    const before = h.approx_tokens;
+
+    try h.addUserMessage("the refused one");
+    var resp = protocol.Response.init(alloc);
+    defer resp.deinit();
+    try resp.content.append(alloc, .{ .tool_use = .{ .id = "t1", .name = "bash", .input_json = "{}" } });
+    try h.addAssistantResponse(&resp);
+    try h.addToolResults(&.{.{ .tool_use_id = "t1", .content = "output", .is_error = false }});
+
+    h.dropLastTurn();
+    try std.testing.expectEqual(@as(usize, 1), h.messages.items.len);
+    try std.testing.expectEqualStrings("first question", h.messages.items[0].content.items[0].text);
+    try std.testing.expect(h.approx_tokens <= before);
+    h.dropLastTurn();
+    h.dropLastTurn(); // nothing left to drop
+    try std.testing.expectEqual(@as(usize, 0), h.messages.items.len);
+}

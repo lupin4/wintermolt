@@ -6,6 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`scripts/set-key.ps1`** (Windows) asks for an Anthropic API key without
+  showing it, checks it with Anthropic, saves it to `~/.wintermolt/.env`, and
+  offers to remove an old `ANTHROPIC_API_KEY` variable that would win over it.
+
+### Fixed
+
+- **`/think off` works on `claude-sonnet-5-5`**, the default. It thinks unless
+  told `between_tools`, which is now sent.
+- **A request Claude declines says so**, with Anthropic's category and reason,
+  in place of an empty reply or "Unknown stop reason". The declined message
+  leaves the conversation, so the next one is not declined with it.
+
 ## [0.8.0] — 2026-12-06
 
 ### Added

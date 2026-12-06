@@ -100,7 +100,7 @@ pub const Client = struct {
         text_cb: ?sse.TextCallback,
     ) !protocol.Response {
         // Serialize request body
-        const wire = protocol.claudeThinking(self.model, protocol.claudeLevel(self.think, self.thought_while_off), protocol.hasThinking(messages));
+        const wire = protocol.claudeThinking(self.model, protocol.claudeLevel(self.model, self.think, self.thought_while_off), protocol.hasThinking(messages));
         const body = try protocol.serializeRequest(
             self.alloc,
             self.model,

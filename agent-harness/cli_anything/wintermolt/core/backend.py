@@ -112,8 +112,8 @@ def run_extension_command(subcommand: str, arg: Optional[str] = None) -> dict:
 
 def get_version() -> Optional[str]:
     """Get wintermolt version string."""
-    binary = find_binary()
     try:
+        binary = find_binary()
         result = subprocess.run(
             [binary, "--version"], capture_output=True, text=True, timeout=5
         )
