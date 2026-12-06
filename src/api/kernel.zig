@@ -205,6 +205,7 @@ pub const KernelClient = struct {
                     .tool_use => |tu| try w.print("[tool_use {s}({s})]", .{ tu.name, tu.input_json }),
                     .tool_result => |tr| try w.print("[tool_result: {s}]", .{tr.content}),
                     .image => try w.writeAll("[image omitted — kernel backend is text-only]"),
+                    .thinking, .redacted_thinking => {}, // Claude's own
                 }
             }
             const content_slice = try buf.toOwnedSlice();

@@ -290,6 +290,7 @@ fn serializeOpenAiRequest(
                 .tool_result => has_tool_result = true,
                 .text => has_text = true,
                 .image => has_image = true,
+                .thinking, .redacted_thinking => {}, // Claude's own; other APIs take none
             }
         }
 
@@ -415,8 +416,11 @@ fn serializeOpenAiRequest(
             continue;
         }
         try w.writeAll("\",\"content\":\"");
-        for (msg.content.items, 0..) |block, bi| {
-            if (bi > 0) try w.writeAll("\\n");
+        var parts: usize = 0;
+        for (msg.content.items) |block| {
+            if (block == .thinking or block == .redacted_thinking) continue; // Claude's own
+            if (parts > 0) try w.writeAll("\\n");
+            parts += 1;
             switch (block) {
                 .text => |text| try writeJsonStr(w, text),
                 .image => try w.writeAll("[image]"),
@@ -530,4 +534,16 @@ test "stream_options: sent when asked, and a 400 naming it is recognised" {
     try std.testing.expect(rejectsStreamOptions(400, "{\"error\":{\"message\":\"Unrecognized request argument supplied: stream_options\"}}"));
     try std.testing.expect(!rejectsStreamOptions(400, "{\"error\":{\"message\":\"bad model\"}}"));
     try std.testing.expect(!rejectsStreamOptions(500, "stream_options"));
+}
+
+test "openai request: a Claude thinking block is left out, the text kept" {
+    const alloc = std.testing.allocator;
+    var reply = protocol.Message{ .role = .assistant };
+    defer reply.content.deinit(alloc);
+    try reply.content.append(alloc, .{ .thinking = .{ .thinking = "secret plan", .signature = "sig" } });
+    try reply.content.append(alloc, .{ .text = "ok" });
+    const body = try serializeOpenAiRequest(alloc, "m", "", &.{reply}, &.{}, 64, false);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "secret plan") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"ok\"") != null);
 }

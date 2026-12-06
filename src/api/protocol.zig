@@ -34,7 +34,14 @@ pub const ContentBlock = union(enum) {
     tool_use: ToolUse,
     tool_result: ToolResult,
     image: ImageSource,
+    /// Claude's reasoning. Sent back unchanged in a tool loop, as Claude
+    /// requires; kept in memory only, never stored or shown.
+    thinking: Thinking,
+    /// Reasoning Claude encrypted: the block's `data`, sent back as received.
+    redacted_thinking: []const u8,
 };
+
+pub const Thinking = struct { thinking: []const u8, signature: []const u8 };
 
 pub const ImageSource = struct {
     media_type: []const u8, // "image/jpeg", "image/png", "image/gif", "image/webp"
@@ -71,6 +78,15 @@ pub const Message = struct {
         self.content.deinit(alloc);
     }
 };
+
+/// A Claude thinking block anywhere in the request.
+pub fn hasThinking(messages: []const Message) bool {
+    for (messages) |msg| for (msg.content.items) |block| switch (block) {
+        .thinking, .redacted_thinking => return true,
+        else => {},
+    };
+    return false;
+}
 
 /// An image anywhere in the request: attached by the user, or returned by a tool.
 pub fn hasImage(messages: []const Message) bool {
@@ -292,8 +308,23 @@ fn serializeMessage(w: anytype, msg: Message, cache_tail: bool) !void {
                 try w.writeAll(img.data); // base64 is JSON-safe
                 try w.writeAll("\"}");
             },
+            // Exactly as received: Claude checks that past thinking is unedited.
+            .thinking => |t| {
+                try w.writeAll("{\"type\":\"thinking\",\"thinking\":\"");
+                try writeJsonString(w, t.thinking);
+                try w.writeAll("\",\"signature\":\"");
+                try writeJsonString(w, t.signature);
+                try w.writeByte('"');
+            },
+            .redacted_thinking => |data| {
+                try w.writeAll("{\"type\":\"redacted_thinking\",\"data\":\"");
+                try writeJsonString(w, data);
+                try w.writeByte('"');
+            },
         }
-        if (cache_tail and bi == msg.content.items.len - 1) {
+        // A thinking block cannot carry cache_control.
+        const cacheable = block != .thinking and block != .redacted_thinking;
+        if (cache_tail and cacheable and bi == msg.content.items.len - 1) {
             try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}");
         }
         try w.writeByte('}');
@@ -432,4 +463,20 @@ test "hasImage: an image the user attached or a tool returned, not text alone" {
     defer tool_img.deinit(alloc);
     try tool_img.content.append(alloc, .{ .tool_result = .{ .tool_use_id = "t1", .content = "Image attached.", .content_blocks = &blocks } });
     try std.testing.expect(hasImage(&.{ text, tool_img }));
+}
+
+test "thinking: serialized back as received, before the tool call" {
+    const alloc = std.testing.allocator;
+    var reply = Message{ .role = .assistant };
+    defer reply.content.deinit(alloc);
+    try reply.content.append(alloc, .{ .thinking = .{ .thinking = "a \"q\"", .signature = "sig" } });
+    try reply.content.append(alloc, .{ .redacted_thinking = "ZZ" });
+    try reply.content.append(alloc, .{ .tool_use = .{ .id = "t1", .name = "ls", .input_json = "{}" } });
+    const body = try serializeRequest(alloc, "m", "", &.{reply}, &.{}, 64);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "{\"type\":\"thinking\",\"thinking\":\"a \\\"q\\\"\",\"signature\":\"sig\"},{\"type\":\"redacted_thinking\",\"data\":\"ZZ\"},{\"type\":\"tool_use\"") != null);
+    try std.testing.expect(hasThinking(&.{reply}));
+    var plain = try Message.initUser(alloc, "hi");
+    defer plain.deinit(alloc);
+    try std.testing.expect(!hasThinking(&.{plain}));
 }

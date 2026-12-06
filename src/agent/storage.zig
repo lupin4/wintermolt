@@ -813,8 +813,12 @@ fn serializeContentBlocks(alloc: Allocator, blocks: []const protocol.ContentBloc
     const w = &buf.writer;
 
     try w.writeByte('[');
-    for (blocks, 0..) |block, i| {
-        if (i > 0) try w.writeByte(',');
+    var written: usize = 0;
+    for (blocks) |block| {
+        // Thinking stays in memory: never stored, never matched by history search.
+        if (block == .thinking or block == .redacted_thinking) continue;
+        if (written > 0) try w.writeByte(',');
+        written += 1;
         switch (block) {
             .text => |text| {
                 try w.writeAll("{\"type\":\"text\",\"text\":");
@@ -845,6 +849,7 @@ fn serializeContentBlocks(alloc: Allocator, blocks: []const protocol.ContentBloc
                 // Store a placeholder instead.
                 try w.writeAll("{\"type\":\"image\",\"text\":\"[image frame]\"}");
             },
+            .thinking, .redacted_thinking => unreachable, // skipped above
         }
     }
     try w.writeByte(']');
