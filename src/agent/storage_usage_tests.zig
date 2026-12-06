@@ -7,6 +7,7 @@
 const std = @import("std");
 const storage = @import("storage.zig");
 const usage = @import("usage.zig");
+const chat_usage = @import("../chat/usage_reply.zig");
 
 test "usage table: rows sum by period, conversation and session key, read back read-only" {
     const gpa = std.testing.allocator;
@@ -49,4 +50,21 @@ test "usage table: rows sum by period, conversation and session key, read back r
     try std.testing.expectEqual(@as(usize, 2), all.len);
     try std.testing.expectEqualStrings("claude", all[0].backend); // most expensive first
     try std.testing.expectError(error.SqliteStepFailed, ro.saveUsage(row(2000, "c", "k3", "claude", "sonnet", 1, 1, 1)));
+}
+
+test "chat /usage with history off answers from memory, never from a database file" {
+    const gpa = std.testing.allocator;
+    var board = usage.Board.init(gpa);
+    defer board.deinit();
+    var snap: usage.Snapshot = .{};
+    snap.totals.calls = 2;
+    board.publish("k", snap);
+    var reader: chat_usage.Reader = .{ .board = &board, .history_enabled = false };
+    defer reader.deinit();
+    var buf: std.Io.Writer.Allocating = .init(gpa);
+    defer buf.deinit();
+    try reader.write(&buf.writer, gpa, "/usage week", "k");
+    try std.testing.expect(std.mem.indexOf(u8, buf.written(), "history is off") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.written(), "2 calls") != null);
+    try std.testing.expect(!reader.tried);
 }

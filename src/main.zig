@@ -27,6 +27,7 @@ const control = @import("agent/control.zig");
 const chat_bridge = @import("chat/bridge.zig");
 const chat_access = @import("chat/access.zig");
 const chat_queue = @import("chat/queue.zig");
+const chat_usage = @import("chat/usage_reply.zig");
 const web_bridge = @import("web/bridge.zig");
 const web_server = @import("web/server.zig");
 const builtin = @import("builtin");
@@ -439,8 +440,8 @@ pub fn main(init: std.process.Init) !void {
         defer queue.deinit();
         var board = usage_mod.Board.init(std.heap.c_allocator);
         defer board.deinit();
-        var reader: ChatReader = .{ .bridge = &bridge, .policy = &chat_policy, .store = &access_store, .router = &router, .queue = &queue, .board = &board };
-        defer if (reader.usage_db) |*d| d.deinit();
+        var reader: ChatReader = .{ .bridge = &bridge, .policy = &chat_policy, .store = &access_store, .router = &router, .queue = &queue, .usage = .{ .board = &board, .history_enabled = config.history_enabled } };
+        defer reader.usage.deinit();
         var chat_asker: ChatAsker = .{ .bridge = &bridge };
         control.setAsker(chat_asker.asker());
         const reader_thread = std.Thread.spawn(.{}, ChatReader.run, .{&reader}) catch |e| {
@@ -851,12 +852,8 @@ const ChatReader = struct {
     store: *chat_access.Store,
     router: *router_mod.Router,
     queue: *chat_queue.Queue,
-    /// What the main thread published after each call: /status and /context.
-    board: *usage_mod.Board,
-    /// /usage's own read-only connection (WAL allows it beside the writer);
-    /// opened at the first /usage, null when that failed.
-    usage_db: ?storage_mod.Storage = null,
-    usage_db_tried: bool = false,
+    /// /status, /context and /usage, answered here without the agents.
+    usage: chat_usage.Reader,
 
     fn run(self: *ChatReader) void {
         defer self.queue.close();
@@ -868,7 +865,7 @@ const ChatReader = struct {
     fn answerUsage(self: *ChatReader, msg: chat_bridge.ChatMessage, session_key: []const u8) void {
         var buf: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
         defer buf.deinit();
-        chatUsageText(self, &buf.writer, std.heap.c_allocator, msg.text, session_key) catch |e| {
+        self.usage.write(&buf.writer, std.heap.c_allocator, msg.text, session_key) catch |e| {
             return self.reply(msg, @errorName(e));
         };
         self.reply(msg, buf.written());
@@ -950,13 +947,13 @@ const ChatReader = struct {
                     if (self.queue.isRunning(session_key)) "Working on your reply." else "Not working on your reply.",
                     self.queue.waiting(),
                 }) catch {};
-                if (self.board.get(session_key)) |snap| usage_mod.writeStatus(&w, snap) catch {} else w.writeAll("no call yet") catch {};
+                if (self.usage.board.get(session_key)) |snap| usage_mod.writeStatus(&w, snap) catch {} else w.writeAll("no call yet") catch {};
                 return self.reply(msg, w.buffered());
             },
             .context => {
                 var buf: [512]u8 = undefined;
                 var w: std.Io.Writer = .fixed(&buf);
-                usage_mod.writeContext(&w, self.board.get(session_key) orelse .{}) catch {};
+                usage_mod.writeContext(&w, self.usage.board.get(session_key) orelse .{}) catch {};
                 return self.reply(msg, w.buffered());
             },
             .usage => return self.answerUsage(msg, session_key),
@@ -1001,27 +998,6 @@ const ChatReader = struct {
         }
     }
 };
-
-/// /usage in chat: this session's rows from the read-only connection; the
-/// published totals when the database cannot be opened.
-fn chatUsageText(self: *ChatReader, w: *std.Io.Writer, gpa: std.mem.Allocator, text: []const u8, session_key: []const u8) !void {
-    var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
-    _ = it.next(); // /usage
-    const period = usage_mod.Period.parse(it.next() orelse "") orelse return w.writeAll("Use: /usage [session|today|week|all]");
-    const snap = self.board.get(session_key) orelse usage_mod.Snapshot{};
-    if (!self.usage_db_tried) {
-        self.usage_db_tried = true;
-        self.usage_db = storage_mod.Storage.openReadOnly(gpa) catch null;
-    }
-    const db = if (self.usage_db) |*d| d else return usage_mod.writeUsageNoHistory(w, period, snap.totals);
-    const filter: usage_mod.Filter = if (period == .session)
-        (if (snap.conversationId().len > 0) .{ .conversation = snap.conversationId() } else return usage_mod.writeUsage(w, "session", &.{}))
-    else
-        .{ .session_key = session_key };
-    const rows = try db.sumUsage(gpa, period.since(fsio.timestamp()), filter);
-    defer storage_mod.freeModelTotals(gpa, rows);
-    try usage_mod.writeUsage(w, @tagName(period), rows);
-}
 
 /// One queued chat message, answered. On the main thread, the only one that
 /// touches the agents.
@@ -1807,6 +1783,13 @@ fn spawnSubagent(
         return alloc.dupe(u8, "Error: Failed to create subagent") catch return @constCast("");
     };
     defer child_agent.deinit();
+    // The child's own turn overwrites mgr.parent; keep the caller's, credit
+    // the child's totals to it, and put it back.
+    const parent = mgr.parent;
+    defer {
+        parent.credit(child_agent.session_totals);
+        mgr.parent = parent;
+    }
 
     // Set depth and subagent manager for recursive spawning
     child_agent.depth = child_depth;
@@ -1819,9 +1802,9 @@ fn spawnSubagent(
 
     child_agent.startConversation();
     // The child's calls count toward the parent's conversation and session.
-    child_agent.usage_conversation_id = mgr.parent.conversation_id;
-    child_agent.setSessionKey(mgr.parent.session_key) catch {};
-    _ = child_agent.setThink(mgr.parent.think);
+    child_agent.usage_conversation_id = parent.conversation_id;
+    child_agent.setSessionKey(parent.session_key) catch {};
+    _ = child_agent.setThink(parent.think);
 
     // Capture output
     var output_buf: ArrayList(u8) = .empty;
@@ -2238,6 +2221,7 @@ test {
     _ = @import("api/ndjson.zig");
     _ = @import("api/prices.zig");
     _ = @import("agent/usage.zig");
+    _ = @import("agent/loop.zig");
     _ = @import("api/ollama.zig");
     _ = @import("api/openai_sse.zig");
     _ = @import("api/protocol.zig");

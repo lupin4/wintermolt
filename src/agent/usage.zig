@@ -104,6 +104,13 @@ pub const Context = struct {
     conversation_id: ?[]const u8 = null,
     session_key: []const u8 = "repl",
     think: ?protocol.ThinkLevel = null,
+    /// The parent's in-memory totals, so /status counts its subagents too.
+    totals: ?*Totals = null,
+
+    /// Add a finished subagent's totals to the parent's.
+    pub fn credit(self: Context, child: Totals) void {
+        if (self.totals) |t| t.* = plus(t.*, child);
+    }
 };
 
 /// The last call's prompt size and what it was made of, for /context.
@@ -127,6 +134,11 @@ pub const Snapshot = struct {
     model_len: usize = 0,
     conversation_buf: [36]u8 = undefined,
     conversation_len: usize = 0,
+    /// The backend and model of the last answer: a fallback when they differ.
+    answered_backend_buf: [16]u8 = undefined,
+    answered_backend_len: usize = 0,
+    answered_model_buf: [96]u8 = undefined,
+    answered_model_len: usize = 0,
     think: ?protocol.ThinkLevel = null,
     totals: Totals = .{},
     last: LastCall = .{},
@@ -135,6 +147,20 @@ pub const Snapshot = struct {
         self.backend_len = copyInto(&self.backend_buf, backend_name);
         self.model_len = copyInto(&self.model_buf, model_name);
         self.conversation_len = copyInto(&self.conversation_buf, conversation_id orelse "");
+    }
+
+    pub fn setAnswered(self: *Snapshot, backend_name: []const u8, model_name: []const u8) void {
+        self.answered_backend_len = copyInto(&self.answered_backend_buf, backend_name);
+        self.answered_model_len = copyInto(&self.answered_model_buf, model_name);
+    }
+
+    /// The backend and model that last answered, when not the configured ones.
+    pub fn fallback(self: *const Snapshot) ?[2][]const u8 {
+        const b = self.answered_backend_buf[0..self.answered_backend_len];
+        const m = self.answered_model_buf[0..self.answered_model_len];
+        if (!self.last.made or b.len == 0) return null;
+        if (std.mem.eql(u8, b, self.backend()) and std.mem.eql(u8, m, self.model())) return null;
+        return .{ b, m };
     }
 
     pub fn backend(self: *const Snapshot) []const u8 {
@@ -305,7 +331,9 @@ pub fn writeContext(w: anytype, snap: Snapshot) !void {
 
 /// /status: what answers, at what think level, this session so far.
 pub fn writeStatus(w: anytype, snap: Snapshot) !void {
-    try w.print("backend: {s}\nmodel: {s}\nthink: {s}\nsession: ", .{ snap.backend(), snap.model(), if (snap.think) |t| @tagName(t) else "default" });
+    try w.print("backend: {s}\nmodel: {s}\n", .{ snap.backend(), snap.model() });
+    if (snap.fallback()) |f| try w.print("answered by: {s} {s} (fallback)\n", .{ f[0], f[1] });
+    try w.print("think: {s}\nsession: ", .{if (snap.think) |t| @tagName(t) else "default"});
     const t = snap.totals;
     if (t.calls == 0) {
         try w.writeAll("no calls\n");
@@ -454,4 +482,30 @@ test "writeUsageNoHistory: says history is off, except for the session" {
     var w2 = testOut(&arr2);
     try writeUsageNoHistory(&w2, .session, t);
     try std.testing.expect(!has(w2.buffered(), "history is off") and has(w2.buffered(), "3 calls"));
+}
+
+test "writeStatus: names the backend that answered when a fallback did" {
+    var snap: Snapshot = .{ .last = .{ .made = true, .reported = true, .input_total = 10 } };
+    snap.setStrings("claude", "claude-sonnet-4-6", null);
+    snap.setAnswered("ollama", "qwen3:8b");
+    var arr: [1024]u8 = undefined;
+    var w = testOut(&arr);
+    try writeStatus(&w, snap);
+    try std.testing.expect(has(w.buffered(), "answered by: ollama qwen3:8b"));
+
+    snap.setAnswered("claude", "claude-sonnet-4-6");
+    var arr2: [1024]u8 = undefined;
+    var w2 = testOut(&arr2);
+    try writeStatus(&w2, snap);
+    try std.testing.expect(!has(w2.buffered(), "answered by"));
+}
+
+test "Context.credit adds a subagent's totals to its parent's" {
+    var parent: Totals = .{ .calls = 1, .cost_micros = 10 };
+    const ctx: Context = .{ .totals = &parent };
+    ctx.credit(.{ .calls = 2, .input = 50, .cost_micros = 5 });
+    try std.testing.expectEqual(@as(u64, 3), parent.calls);
+    try std.testing.expectEqual(@as(u64, 15), parent.cost_micros);
+    const none: Context = .{};
+    none.credit(.{ .calls = 9 }); // no parent: nothing to do
 }

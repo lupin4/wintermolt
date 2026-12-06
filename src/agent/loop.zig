@@ -56,6 +56,15 @@ pub const Backend = union(enum) {
     openai: deepseek_mod.DeepSeekClient,
     kernel: kernel_mod.KernelClient,
     forai: forai_mod.ForAIClient,
+
+    /// The name its answers and usage rows carry: an OpenAI-compatible
+    /// backend's label (deepseek, qwen, gemini), else the backend.
+    pub fn stamp(self: Backend) []const u8 {
+        return switch (self) {
+            .openai => |o| o.label,
+            else => @tagName(self),
+        };
+    }
 };
 
 pub const AgentLoop = struct {
@@ -114,6 +123,10 @@ pub const AgentLoop = struct {
     last_call: usage.LastCall = .{},
     /// Where chat's reader thread reads /status and /context (chat only).
     usage_board: ?*usage.Board = null,
+    /// Who answered the last call (borrowed: literals and config- or
+    /// client-owned names, as Response stamps them).
+    last_backend: []const u8 = "",
+    last_model: []const u8 = "",
 
     /// A voice conversation pauses between turns, so keep a local model loaded
     /// 30 minutes rather than Ollama's 5 (unless WINTERMOLT_OLLAMA_KEEP_ALIVE
@@ -271,7 +284,9 @@ pub const AgentLoop = struct {
     pub fn snapshot(self: *const AgentLoop) usage.Snapshot {
         var s: usage.Snapshot = .{ .think = self.think, .totals = self.session_totals, .last = self.last_call };
         const info = self.getBackendInfo();
-        s.setStrings(info.name, info.model, self.usage_conversation_id orelse self.conversation_id);
+        // stamp, not info.name: a fallback is a name differing from what answers carry.
+        s.setStrings(self.backend.stamp(), info.model, self.usage_conversation_id orelse self.conversation_id);
+        s.setAnswered(self.last_backend, self.last_model);
         return s;
     }
 
@@ -280,7 +295,10 @@ pub const AgentLoop = struct {
     pub fn setThink(self: *AgentLoop, level: ?protocol.ThinkLevel) usage.ThinkReply {
         self.think = level;
         switch (self.backend) {
-            .claude => |*c| c.think = level,
+            .claude => |*c| {
+                c.think = level;
+                c.thought_while_off = false; // learned again under the new level
+            },
             .openai => |*o| o.reasoning_effort = level,
             .ollama => |*o| o.think = if (level) |l| l != .off else ollama_mod.parseThink(compat.getenv("WINTERMOLT_OLLAMA_THINK")),
             .kernel, .forai => {},
@@ -307,6 +325,8 @@ pub const AgentLoop = struct {
     fn resetUsage(self: *AgentLoop) void {
         self.session_totals = .{};
         self.last_call = .{};
+        self.last_backend = "";
+        self.last_model = "";
         if (self.usage_board) |b| b.publish(self.sessionKey(), self.snapshot());
     }
 
@@ -430,6 +450,7 @@ pub const AgentLoop = struct {
                 .conversation_id = self.usage_conversation_id orelse self.conversation_id,
                 .session_key = self.sessionKey(),
                 .think = self.think,
+                .totals = &self.session_totals,
             };
         }
         defer tools.setSubagentManager(null, 0);
@@ -687,6 +708,17 @@ pub const AgentLoop = struct {
             };
             u.output = out_chars / 3;
         }
+
+        self.last_backend = backend;
+        self.last_model = model;
+        // A Claude model that thinks under /think off thinks regardless; from
+        // now on its requests keep block_binding (protocol.claudeLevel).
+        if (self.think == .off and std.mem.eql(u8, backend, "claude")) switch (self.backend) {
+            .claude => |*c| for (resp.content.items) |b| {
+                if (b == .thinking or b == .redacted_thinking) c.thought_while_off = true;
+            },
+            else => {},
+        };
 
         const row = usage.makeRow(fsio.timestamp(), self.usage_conversation_id orelse self.conversation_id, self.sessionKey(), backend, model, u);
         if (self.storage) |*s| s.saveUsage(row) catch {};
@@ -1243,3 +1275,8 @@ pub const AgentLoop = struct {
         buf.appendSlice(alloc, text) catch {};
     }
 };
+
+test "Backend.stamp: an OpenAI-compatible backend goes by its label, as its answers do" {
+    const b: Backend = .{ .openai = .{ .alloc = std.testing.allocator, .api_key = "", .model = "deepseek-chat", .api_url = "", .max_tokens = 1, .label = "deepseek" } };
+    try std.testing.expectEqualStrings("deepseek", b.stamp());
+}

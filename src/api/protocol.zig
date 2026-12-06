@@ -180,6 +180,14 @@ pub fn claudeThinking(model: []const u8, level: ?ThinkLevel, history_has_thinkin
     }
 }
 
+/// The level the Claude request uses. `off` turns into unset once the model
+/// has produced thinking while off: it thinks regardless, unset is what off
+/// already does on the wire for it, and unset keeps block_binding (spec §6).
+pub fn claudeLevel(level: ?ThinkLevel, thought_while_off: bool) ?ThinkLevel {
+    const l = level orelse return null;
+    return if (l == .off and thought_while_off) null else l;
+}
+
 /// max_tokens with thinking on: 64000 on 4.6 and later with an effort (they all
 /// allow 128K out); budget + 8192 on the budget form, at most 24192.
 pub fn claudeMaxTokens(base: u32, wire: ThinkingWire) u32 {
@@ -396,7 +404,12 @@ fn serializeMessage(w: anytype, msg: Message, cache_tail: bool) !void {
 pub fn isContextOverflow(http_code: c_long, body: []const u8) bool {
     if (http_code == 413) return true;
     if (http_code != 400) return false;
-    const signs = [_][]const u8{ "prompt is too long", "context_length_exceeded", "maximum context length" };
+    const signs = [_][]const u8{
+        "prompt is too long", "context_length_exceeded", "maximum context length",
+        "exceed context limit", // Anthropic: input plus max_tokens over the window
+        "context size", // llama.cpp server
+        "Range of input length", // Qwen
+    };
     for (signs) |sign| if (std.mem.indexOf(u8, body, sign) != null) return true;
     return false;
 }
@@ -597,4 +610,18 @@ test "/think wire: unset with thinking in history still sends adaptive and block
 test "ThinkLevel.parse takes the tag names only" {
     try std.testing.expectEqual(@as(?ThinkLevel, .xhigh), ThinkLevel.parse("xhigh"));
     try std.testing.expectEqual(@as(?ThinkLevel, null), ThinkLevel.parse("bogus"));
+}
+
+test "isContextOverflow: Anthropic's max_tokens wording, llama.cpp and Qwen" {
+    try std.testing.expect(isContextOverflow(400, "{\"error\":{\"message\":\"input length and `max_tokens` exceed context limit: 190000 + 24192 > 200000\"}}"));
+    try std.testing.expect(isContextOverflow(400, "{\"error\":{\"message\":\"the request exceeds the available context size, try increasing it\"}}"));
+    try std.testing.expect(isContextOverflow(400, "{\"error\":{\"message\":\"Range of input length should be [1, 30720]\"}}"));
+}
+
+test "claudeLevel: off becomes unset once the model has thought while off" {
+    try std.testing.expectEqual(@as(?ThinkLevel, null), claudeLevel(.off, true));
+    try std.testing.expectEqual(@as(?ThinkLevel, .off), claudeLevel(.off, false));
+    try std.testing.expectEqual(@as(?ThinkLevel, .high), claudeLevel(.high, true));
+    // Then a history with thinking gets block_binding, as unset does.
+    try std.testing.expect(claudeThinking("claude-opus-5-5", claudeLevel(.off, true), true).kind == .adaptive);
 }

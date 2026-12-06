@@ -230,7 +230,8 @@ var stream_options_ok: bool = true;
 
 /// An older OpenAI-compatible server answers 400 naming the field it does not know.
 pub fn rejectsStreamOptions(http_code: c_long, body: []const u8) bool {
-    return http_code == 400 and std.mem.indexOf(u8, body, "stream_options") != null;
+    // 422: servers that validate the body strictly (FastAPI/pydantic).
+    return (http_code == 400 or http_code == 422) and std.mem.indexOf(u8, body, "stream_options") != null;
 }
 
 /// curl write callback for OpenAI SSE streaming
@@ -569,4 +570,8 @@ test "reasoning_effort: xhigh sends high; unset and off send nothing" {
     const o = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false, .off);
     defer alloc.free(o);
     try std.testing.expect(std.mem.indexOf(u8, n, "reasoning_effort") == null and std.mem.indexOf(u8, o, "reasoning_effort") == null);
+}
+
+test "stream_options: a strict server's 422 is recognised too" {
+    try std.testing.expect(rejectsStreamOptions(422, "{\"detail\":[{\"loc\":[\"body\",\"stream_options\"],\"msg\":\"extra fields not permitted\"}]}"));
 }

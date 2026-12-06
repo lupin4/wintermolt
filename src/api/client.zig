@@ -71,6 +71,9 @@ pub const Client = struct {
     max_tokens: u32,
     /// /think; null leaves the model to its default.
     think: ?protocol.ThinkLevel = null,
+    /// Set by the loop once this model answered with thinking under /think
+    /// off (protocol.claudeLevel).
+    thought_while_off: bool = false,
 
     pub fn init(
         alloc: Allocator,
@@ -97,7 +100,7 @@ pub const Client = struct {
         text_cb: ?sse.TextCallback,
     ) !protocol.Response {
         // Serialize request body
-        const wire = protocol.claudeThinking(self.model, self.think, protocol.hasThinking(messages));
+        const wire = protocol.claudeThinking(self.model, protocol.claudeLevel(self.think, self.thought_while_off), protocol.hasThinking(messages));
         const body = try protocol.serializeRequest(
             self.alloc,
             self.model,
