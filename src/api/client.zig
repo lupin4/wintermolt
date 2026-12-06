@@ -185,17 +185,17 @@ pub const Client = struct {
                 continue;
             }
 
-            // Print error details from response body (parser captured it as raw text)
             const stderr = stdio.stderr();
-            const error_body = parser.getAccumulatedText();
-            if (error_body.len > 0) {
-                stderr.print("\n[HTTP {d}] {s}\n", .{ http_code, error_body[0..@min(error_body.len, 500)] }) catch {};
+            const error_text = parser.httpErrorText();
+            if (error_text.len > 0) {
+                stderr.print("\n[HTTP {d}] {s}\n", .{ http_code, error_text }) catch {};
             } else {
                 stderr.print("\n[HTTP {d}] API request failed\n", .{http_code}) catch {};
             }
 
-            // Context overflow: prompt too large (400 or 413)
-            if (http_code == 400 or http_code == 413) return error.ContextOverflow;
+            // Only a prompt that does not fit is compacted and resent; any
+            // other refusal goes to the fallback chain.
+            if (protocol.isContextOverflow(http_code, parser.raw_head.items)) return error.ContextOverflow;
 
             // Rate limit exhausted retries — return specific error so fallback
             // chain can prioritize local models (zero rate limits)

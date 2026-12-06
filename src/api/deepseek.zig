@@ -177,7 +177,7 @@ pub const DeepSeekClient = struct {
                 stderr.print("\n[{s} HTTP {d}] Request failed\n", .{ self.label, http_code }) catch {};
             }
 
-            if (http_code == 400 or http_code == 413) return error.ContextOverflow;
+            if (protocol.isContextOverflow(http_code, parser.raw_head.items)) return error.ContextOverflow;
             return error.HttpError;
         }
 

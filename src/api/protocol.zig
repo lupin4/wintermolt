@@ -261,6 +261,17 @@ fn serializeMessage(w: anytype, msg: Message) !void {
     try w.writeAll("]}");
 }
 
+/// A refused request is a full context only when the provider says so. Any
+/// other 400 (a field the model does not take, say) is an ordinary failure that
+/// the fallback chain handles; compacting and resending it changes nothing.
+pub fn isContextOverflow(http_code: c_long, body: []const u8) bool {
+    if (http_code == 413) return true;
+    if (http_code != 400) return false;
+    const signs = [_][]const u8{ "prompt is too long", "context_length_exceeded", "maximum context length" };
+    for (signs) |sign| if (std.mem.indexOf(u8, body, sign) != null) return true;
+    return false;
+}
+
 /// Write a JSON-escaped string (without surrounding quotes).
 fn writeJsonString(w: anytype, s: []const u8) !void {
     for (s) |c| {
@@ -281,6 +292,16 @@ fn writeJsonString(w: anytype, s: []const u8) !void {
             },
         }
     }
+}
+
+test "isContextOverflow: 413, or a 400 that says the prompt is too long" {
+    try std.testing.expect(isContextOverflow(413, ""));
+    try std.testing.expect(isContextOverflow(400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}"));
+    try std.testing.expect(isContextOverflow(400, "{\"error\":{\"code\":\"context_length_exceeded\"}}"));
+    try std.testing.expect(isContextOverflow(400, "This model's maximum context length is 65536 tokens"));
+    try std.testing.expect(!isContextOverflow(400, "{\"error\":{\"message\":\"Unrecognized request argument supplied: reasoning_effort\"}}"));
+    try std.testing.expect(!isContextOverflow(400, ""));
+    try std.testing.expect(!isContextOverflow(500, "prompt is too long"));
 }
 
 test "claude request: a user image goes as a base64 image block before the text" {

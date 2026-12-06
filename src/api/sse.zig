@@ -67,6 +67,11 @@ pub const StreamParser = struct {
     stream_failed: bool = false,
     /// That event's message, owned. Optional — stream_failed stands on its own.
     stream_error: ?[]u8 = null,
+    /// The first bytes of the body as sent. An error body is JSON, not SSE, and
+    /// the line buffer is cleared at its newline; httpErrorText reads it here.
+    raw_head: ArrayList(u8) = .empty,
+
+    const raw_head_cap = 4096;
 
     pub fn init(alloc: Allocator, text_cb: ?TextCallback) StreamParser {
         return .{
@@ -86,6 +91,7 @@ pub const StreamParser = struct {
         self.tool_inputs.deinit(self.alloc);
         self.line_buf.deinit(self.alloc);
         if (self.stream_error) |msg| self.alloc.free(msg);
+        self.raw_head.deinit(self.alloc);
     }
 
     /// Reset accumulated state for retry (e.g., after HTTP 429).
@@ -107,10 +113,13 @@ pub const StreamParser = struct {
         self.stream_failed = false;
         if (self.stream_error) |msg| self.alloc.free(msg);
         self.stream_error = null;
+        self.raw_head.clearRetainingCapacity();
     }
 
     /// Feed a chunk of raw SSE data from curl. May contain partial lines.
     pub fn feed(self: *StreamParser, chunk: []const u8) !void {
+        const room = raw_head_cap - self.raw_head.items.len;
+        try self.raw_head.appendSlice(self.alloc, chunk[0..@min(room, chunk.len)]);
         for (chunk) |byte| {
             if (byte == '\n') {
                 const line = self.line_buf.items;
@@ -253,6 +262,13 @@ pub const StreamParser = struct {
         // On error responses, the body isn't SSE so it stays in the line buffer
         if (self.line_buf.items.len > 0) return self.line_buf.items;
         return "";
+    }
+
+    /// A non-2xx body, for the error line and for isContextOverflow: the body's
+    /// message when it has one, else its first 500 bytes.
+    pub fn httpErrorText(self: *const StreamParser) []const u8 {
+        const body = std.mem.trim(u8, self.raw_head.items, " \t\r\n");
+        return findJsonString(body, "message") orelse body[0..@min(body.len, 500)];
     }
 
     /// Build a Response from the accumulated stream state.
@@ -499,6 +515,13 @@ test "field lines: event: and data: parse the same with or without the space" {
         try std.testing.expectEqualStrings("hi", parser.text_blocks.items[0]);
         try std.testing.expect(!parser.stream_failed);
     }
+}
+
+test "http error body: kept even when it ends in a newline" {
+    var parser = StreamParser.init(std.testing.allocator, null);
+    defer parser.deinit();
+    try parser.feed("{\"type\":\"error\",\"error\":{\"message\":\"prompt is too long: 1 tokens > 0 maximum\"}}\n");
+    try std.testing.expect(std.mem.indexOf(u8, parser.httpErrorText(), "prompt is too long") != null);
 }
 
 // Anthropic sends overloaded_error and the like inside a 200 stream. Printed
