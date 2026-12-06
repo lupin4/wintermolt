@@ -298,6 +298,9 @@ pub const KernelClient = struct {
         const text_owned = try self.alloc.dupe(u8, accumulated.items);
         try resp.content.append(self.alloc, .{ .text = text_owned });
         resp.stop_reason = if (generated >= self.max_tokens) .max_tokens else .end_turn;
+        resp.usage = .{ .input = @intCast(n_prompt), .output = generated, .reported = true };
+        resp.backend = "kernel";
+        resp.model = self.model_alias;
         return resp;
     }
 };

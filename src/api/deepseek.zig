@@ -76,13 +76,31 @@ pub const DeepSeekClient = struct {
         };
     }
 
-    /// Send a streaming chat completion request.
+    /// Send a streaming chat completion request. Asks for usage in the stream;
+    /// a server that refuses the field gets the request once more without it,
+    /// and never again in this process.
     pub fn sendMessage(
         self: *const DeepSeekClient,
         system_prompt: []const u8,
         messages: []const protocol.Message,
         tools_defs: []const protocol.ToolDefinition,
         text_cb: ?sse.TextCallback,
+    ) !protocol.Response {
+        return self.sendOnce(system_prompt, messages, tools_defs, text_cb, stream_options_ok) catch |e| {
+            if (e != error.StreamOptionsRejected) return e;
+            stream_options_ok = false;
+            stdio.stderr().print("[{s}] server refuses stream_options; asking again without usage\n", .{self.label}) catch {};
+            return self.sendOnce(system_prompt, messages, tools_defs, text_cb, false);
+        };
+    }
+
+    fn sendOnce(
+        self: *const DeepSeekClient,
+        system_prompt: []const u8,
+        messages: []const protocol.Message,
+        tools_defs: []const protocol.ToolDefinition,
+        text_cb: ?sse.TextCallback,
+        include_usage: bool,
     ) !protocol.Response {
         // Serialize request in OpenAI format
         const body = try serializeOpenAiRequest(
@@ -92,6 +110,7 @@ pub const DeepSeekClient = struct {
             messages,
             tools_defs,
             self.max_tokens,
+            include_usage,
         );
         defer self.alloc.free(body);
 
@@ -169,6 +188,8 @@ pub const DeepSeekClient = struct {
                 continue;
             }
 
+            if (include_usage and rejectsStreamOptions(http_code, parser.raw_head.items)) return error.StreamOptionsRejected;
+
             const stderr = stdio.stderr();
             const error_text = parser.httpErrorText();
             if (error_text.len > 0) {
@@ -193,9 +214,21 @@ pub const DeepSeekClient = struct {
             return error.HttpError;
         }
 
-        return parser.toResponse();
+        var resp = parser.toResponse();
+        resp.backend = self.label;
+        resp.model = self.model;
+        return resp;
     }
 };
+
+/// Whether servers here take `stream_options` (usage in the stream). Process
+/// wide, as fallback clients are built per call; agents run on one thread.
+var stream_options_ok: bool = true;
+
+/// An older OpenAI-compatible server answers 400 naming the field it does not know.
+pub fn rejectsStreamOptions(http_code: c_long, body: []const u8) bool {
+    return http_code == 400 and std.mem.indexOf(u8, body, "stream_options") != null;
+}
 
 /// curl write callback for OpenAI SSE streaming
 fn writeCallback(
@@ -221,6 +254,7 @@ fn serializeOpenAiRequest(
     messages: []const protocol.Message,
     tools_defs: []const protocol.ToolDefinition,
     max_tokens: u32,
+    include_usage: bool,
 ) ![]u8 {
     var buf: std.Io.Writer.Allocating = .init(alloc);
     const w = &buf.writer;
@@ -230,6 +264,7 @@ fn serializeOpenAiRequest(
     try w.writeAll("\",\"max_tokens\":");
     try w.print("{d}", .{max_tokens});
     try w.writeAll(",\"stream\":true");
+    if (include_usage) try w.writeAll(",\"stream_options\":{\"include_usage\":true}");
 
     // Messages array (system message first, then conversation)
     try w.writeAll(",\"messages\":[");
@@ -448,7 +483,7 @@ test "openai request: a user image goes as an image_url part beside the text" {
     try msg.content.append(alloc, .{ .image = .{ .media_type = "image/png", .data = "iVBORw0KGgo=" } });
     try msg.content.append(alloc, .{ .text = "what is this?" });
 
-    const body = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64);
+    const body = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false);
     defer alloc.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body,
         \\{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},{"type":"text","text":"what is this?"}]}
@@ -460,7 +495,7 @@ test "openai request: a text-only message stays a plain string" {
     var msg = try protocol.Message.initUser(alloc, "hi");
     defer msg.deinit(alloc);
 
-    const body = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64);
+    const body = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false);
     defer alloc.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body,
         \\{"role":"user","content":"hi"}
@@ -474,9 +509,25 @@ test "openai request: an image a tool returned follows its tool message as a use
     defer msg.deinit(alloc);
     try msg.content.append(alloc, .{ .tool_result = .{ .tool_use_id = "t1", .content = "Image attached.", .content_blocks = &blocks } });
 
-    const body = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64);
+    const body = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false);
     defer alloc.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body,
         \\{"role":"tool","tool_call_id":"t1","content":"Image attached."},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,/9j/"}}]}
     ) != null);
+}
+
+test "stream_options: sent when asked, and a 400 naming it is recognised" {
+    const alloc = std.testing.allocator;
+    var msg = try protocol.Message.initUser(alloc, "hi");
+    defer msg.deinit(alloc);
+    const with = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, true);
+    defer alloc.free(with);
+    try std.testing.expect(std.mem.indexOf(u8, with, ",\"stream\":true,\"stream_options\":{\"include_usage\":true}") != null);
+    const without = try serializeOpenAiRequest(alloc, "m", "", &.{msg}, &.{}, 64, false);
+    defer alloc.free(without);
+    try std.testing.expect(std.mem.indexOf(u8, without, "stream_options") == null);
+
+    try std.testing.expect(rejectsStreamOptions(400, "{\"error\":{\"message\":\"Unrecognized request argument supplied: stream_options\"}}"));
+    try std.testing.expect(!rejectsStreamOptions(400, "{\"error\":{\"message\":\"bad model\"}}"));
+    try std.testing.expect(!rejectsStreamOptions(500, "stream_options"));
 }
