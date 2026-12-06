@@ -215,7 +215,10 @@ pub const Client = struct {
         }
 
         // Build response from accumulated parser state
-        return parser.toResponse();
+        var resp = try parser.toResponse();
+        resp.backend = "claude";
+        resp.model = self.model;
+        return resp;
     }
 };
 

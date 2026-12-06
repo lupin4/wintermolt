@@ -112,11 +112,25 @@ pub const StopReason = enum {
 // Response types (parsed from SSE stream)
 // ---------------------------------------------------------------------------
 
+/// Token counts a backend reported for one call.
+pub const Usage = struct {
+    input: u64 = 0, // billed as input; cache reads and writes are not in it
+    output: u64 = 0,
+    cache_read: u64 = 0,
+    cache_write: u64 = 0,
+    reported: bool = false, // false: the backend gave no numbers
+};
+
 /// Accumulated response from a single API call.
 pub const Response = struct {
     stop_reason: StopReason = .unknown,
     content: ArrayList(ContentBlock) = .empty,
     alloc: Allocator,
+    usage: Usage = .{},
+    /// The backend and model that answered (borrowed, never freed). A fallback
+    /// answer names the fallback, not the backend that was asked.
+    backend: []const u8 = "",
+    model: []const u8 = "",
 
     pub fn init(alloc: Allocator) Response {
         return .{ .alloc = alloc };

@@ -70,6 +70,8 @@ pub const StreamParser = struct {
     /// The first bytes of the body as sent. An error body is JSON, not SSE, and
     /// the line buffer is cleared at its newline; httpErrorText reads it here.
     raw_head: ArrayList(u8) = .empty,
+    /// From message_start (input, cache) and message_delta (output, cumulative).
+    usage: protocol.Usage = .{},
 
     const raw_head_cap = 4096;
 
@@ -114,6 +116,7 @@ pub const StreamParser = struct {
         if (self.stream_error) |msg| self.alloc.free(msg);
         self.stream_error = null;
         self.raw_head.clearRetainingCapacity();
+        self.usage = .{};
     }
 
     /// Feed a chunk of raw SSE data from curl. May contain partial lines.
@@ -158,6 +161,7 @@ pub const StreamParser = struct {
 
     fn handleEvent(self: *StreamParser, etype: EventType, data: []const u8) !void {
         switch (etype) {
+            .message_start => self.handleMessageStart(data),
             .content_block_start => try self.handleBlockStart(data),
             .content_block_delta => try self.handleBlockDelta(data),
             .content_block_stop => self.handleBlockStop(),
@@ -243,6 +247,21 @@ pub const StreamParser = struct {
         if (findJsonString(data, "stop_reason")) |sr| {
             self.stop_reason = protocol.StopReason.fromString(sr);
         }
+        // Cumulative: the last one is the call's total.
+        if (findJsonUint(data, "output_tokens")) |n| {
+            self.usage.output = n;
+            self.usage.reported = true;
+        }
+    }
+
+    fn handleMessageStart(self: *StreamParser, data: []const u8) void {
+        // {"type":"message_start","message":{...,"usage":{"input_tokens":N,
+        //   "cache_creation_input_tokens":N,"cache_read_input_tokens":N,...}}}
+        const input = findJsonUint(data, "input_tokens") orelse return;
+        self.usage.input = input;
+        self.usage.cache_write = findJsonUint(data, "cache_creation_input_tokens") orelse 0;
+        self.usage.cache_read = findJsonUint(data, "cache_read_input_tokens") orelse 0;
+        self.usage.reported = true;
     }
 
     fn handleError(self: *StreamParser, data: []const u8) void {
@@ -275,6 +294,7 @@ pub const StreamParser = struct {
     pub fn toResponse(self: *StreamParser) !protocol.Response {
         var resp = protocol.Response.init(self.alloc);
         resp.stop_reason = self.stop_reason;
+        resp.usage = self.usage;
 
         // Add text blocks
         for (self.text_blocks.items) |tb| {
@@ -330,6 +350,20 @@ pub fn fieldValue(line: []const u8, comptime name: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, line, name ++ ":")) return null;
     const value = line[name.len + 1 ..];
     return if (value.len > 0 and value[0] == ' ') value[1..] else value;
+}
+
+/// The unsigned integer after `"key":`, or null when the key is missing or its
+/// value is not a number (`null`, a string).
+pub fn findJsonUint(json: []const u8, key: []const u8) ?u64 {
+    var search_buf: [128]u8 = undefined;
+    const needle = std.fmt.bufPrint(&search_buf, "\"{s}\":", .{key}) catch return null;
+    const pos = std.mem.indexOf(u8, json, needle) orelse return null;
+    var start = pos + needle.len;
+    while (start < json.len and (json[start] == ' ' or json[start] == '\t')) : (start += 1) {}
+    var end = start;
+    while (end < json.len and json[end] >= '0' and json[end] <= '9') : (end += 1) {}
+    if (end == start) return null;
+    return std.fmt.parseInt(u64, json[start..end], 10) catch null;
 }
 
 /// Extract the value of "index":N from JSON
@@ -515,6 +549,26 @@ test "field lines: event: and data: parse the same with or without the space" {
         try std.testing.expectEqualStrings("hi", parser.text_blocks.items[0]);
         try std.testing.expect(!parser.stream_failed);
     }
+}
+
+test "usage: message_start input and cache fields, message_delta's last output count" {
+    var parser = StreamParser.init(std.testing.allocator, null);
+    defer parser.deinit();
+    try parser.feed("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":4000,\"output_tokens\":1}}}\n\n" ++
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n" ++
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":15}}\n\n");
+    var resp = try parser.toResponse();
+    defer resp.deinit();
+    try std.testing.expectEqual(protocol.Usage{ .input = 25, .output = 15, .cache_read = 4000, .cache_write = 100, .reported = true }, resp.usage);
+}
+
+test "usage: a stream without usage events leaves reported false" {
+    var parser = StreamParser.init(std.testing.allocator, null);
+    defer parser.deinit();
+    try parser.feed("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n");
+    var resp = try parser.toResponse();
+    defer resp.deinit();
+    try std.testing.expect(!resp.usage.reported);
 }
 
 test "http error body: kept even when it ends in a newline" {
