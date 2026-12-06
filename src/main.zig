@@ -55,7 +55,7 @@ const theme_pref = @import("theme_pref.zig");
 const banner = @import("banner.zig");
 const zortui = @import("zortui");
 
-const VERSION = "0.7.0";
+const VERSION = "0.8.0";
 
 /// A panic while the TUI owns the terminal would leave the shell in raw mode on
 /// the alternate screen, with the panic message drawn somewhere invisible. Put
@@ -1615,7 +1615,8 @@ fn handleUsage(agent: *loop_mod.AgentLoop, alloc: std.mem.Allocator, w: anytype,
     const period = usage_mod.Period.parse(arg) orelse return w.writeAll("Use: /usage [session|today|week|all]\n");
     const s = if (agent.storage) |*s| s else return usage_mod.writeUsageNoHistory(w, period, agent.session_totals);
     const filter: usage_mod.Filter = if (period == .session)
-        .{ .conversation = agent.usage_conversation_id orelse agent.conversation_id orelse return usage_mod.writeUsage(w, "session", &.{}) }
+        // The terminal has no stored conversation before its first /new.
+        .{ .conversation = agent.usage_conversation_id orelse agent.conversation_id orelse return usage_mod.writeUsageNoHistory(w, period, agent.session_totals) }
     else
         .all;
     const rows = try s.sumUsage(alloc, period.since(fsio.timestamp()), filter);
