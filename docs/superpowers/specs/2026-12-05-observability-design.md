@@ -1,6 +1,8 @@
 # Observability (OpenClaw parity step 3): design
 
-2026-12-05 · status: draft for approval
+2026-12-05 · status: approved 2026-12-06. Added the same day at the user's request:
+§8 (Claude prompt caching, which OpenClaw has). Also pinned: §3's prices and §5's
+list of older models.
 
 ## Intent
 
@@ -24,6 +26,8 @@ the 30-minute idle restart of a pooled chat session.
 5. A 400 that is not a full context stops being treated as one (§1b), since
    the new fields can draw one.
 6. `OPENCLAW_PARITY.md` rows updated to what ships.
+7. Claude requests use prompt caching (§8), so a conversation's repeated prefix
+   is billed at the cache-read rate instead of full input price.
 
 ## Non-goals
 
@@ -156,6 +160,32 @@ derived, because the ratios differ between models. Local backends (Ollama,
 kernel) cost 0 and show as "local". Any other model has no price: its rows get
 `cost_micros = null` and the commands show tokens with no dollar figure.
 
+The prices, from Anthropic's pricing page as read on 2026-12-06, in $ per million
+tokens (input / output / 5-minute cache write / cache read), with the context
+window:
+
+| Model-id prefix | In | Out | Write | Read | Window |
+|---|---|---|---|---|---|
+| `claude-fable-5-2`, `claude-mythos-5-2` | 8 | 40 | 10 | 0.20 | 1M |
+| `claude-fable-5-1`, `claude-mythos-5-1` | 10 | 50 | 12.50 | 0.25 | 1M |
+| `claude-fable-5`, `claude-mythos-5` | 10 | 50 | 12.50 | 1 | 1M |
+| `claude-opus-5-5` | 4 | 20 | 5 | 0.20 | 1M |
+| `claude-opus-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6` | 5 | 25 | 6.25 | 0.50 | 1M |
+| `claude-opus-4-5` | 5 | 25 | 6.25 | 0.50 | 200K |
+| `claude-opus-4-1`, `claude-opus-4` | 15 | 75 | 18.75 | 1.50 | 200K |
+| `claude-sonnet-5-5` | 2 | 10 | 2.50 | 0.10 | 1M |
+| `claude-sonnet-5` | 2 | 10 | 2.50 | 0.20 | 1M |
+| `claude-sonnet-4-6` | 3 | 15 | 3.75 | 0.30 | 1M |
+| `claude-sonnet-4-5`, `claude-sonnet-4` | 3 | 15 | 3.75 | 0.30 | 200K |
+| `claude-haiku-5-5` (prompt up to 100,000 tokens) | 0.10 | 0.50 | 0.125 | 0.01 | 1M |
+| `claude-haiku-5-5` (prompt over 100,000 tokens) | 0.50 | 2.50 | 0.625 | 0.05 | 1M |
+| `claude-haiku-4-5` | 1 | 5 | 1.25 | 0.10 | 200K |
+
+The longest matching prefix wins, so `claude-sonnet-4-20250514` prices as Sonnet
+4 and `claude-sonnet-4-6` as Sonnet 4.6. Haiku 5.5's prompt length counts input,
+cache reads and cache writes together. Prices change: the table carries the date
+it was read.
+
 ### 4. Commands
 
 All four run in the terminal, the full-screen view and the web page (which run
@@ -199,7 +229,7 @@ main thread touches the agents. The new commands keep that rule:
 | Backend | Set to a level | `off` | Unset |
 |---|---|---|---|
 | Claude 4.6 and later | `"thinking":{"type":"adaptive"}`, `"output_config":{"effort":<level>}` | Omit both. On models where thinking cannot be turned off it keeps running; `/think` says so and suggests `low`. | Omit both. |
-| Claude with the budget form (`claude-3-7-*`, `claude-sonnet-4-*`, `claude-opus-4-2025*`, `claude-opus-4-1*`, and the `-4-5` models) | `"thinking":{"type":"enabled","budget_tokens":N}` with low 2048, medium 8192, high/xhigh/max 16000. No `effort`. | Omit. | Omit. |
+| Claude with the budget form: ids starting `claude-3-7-`, `claude-sonnet-4-2025`, `claude-sonnet-4-0`, `claude-sonnet-4-5`, `claude-opus-4-2025`, `claude-opus-4-0`, `claude-opus-4-1`, `claude-opus-4-5` or `claude-haiku-4-5` (not the bare `claude-sonnet-4-` prefix, which would take in Sonnet 4.6) | `"thinking":{"type":"enabled","budget_tokens":N}` with low 2048, medium 8192, high/xhigh/max 16000. No `effort`. | Omit. | Omit. |
 | Other `claude-3*` | — `/think` says this model does not think. | | |
 | OpenAI-compatible | `"reasoning_effort"`: low/medium/high (xhigh and max send high) | Omit. | Omit. |
 | Ollama | `"think":true` (overrides `WINTERMOLT_OLLAMA_THINK`) | `"think":false` | the env var, as today |
@@ -257,6 +287,40 @@ Update `OPENCLAW_PARITY.md`: `/status`, `/usage`, `/context` → Have;
 "Usage and cost per response" → Part (non-Anthropic APIs unpriced); `/think` →
 Part (no `/reasoning`, `/verbose`). Date the step-3 rows.
 
+### 8. Prompt caching (Claude)
+
+OpenClaw marks Anthropic requests for prompt caching. Wintermolt marks nothing
+today, so every call in a tool loop pays full input price for the system prompt,
+the tool list and the whole history again. This ports Wintermute's request
+caching (Wintermute `3cd67a2`), three of the API's four breakpoints:
+
+- **Tools:** the last tool definition carries `"cache_control":{"type":"ephemeral"}`.
+- **System prompt:** over 2048 characters, it goes as a one-block array whose
+  block carries the marker. Shorter, it stays a plain string; it would be under
+  the cache minimum anyway.
+- **History:** the last block of the last message carries the marker. Each
+  request then reads everything before the newest turn at the cache-read rate
+  and writes only the new turn.
+
+**A tool list that holds still.** The API reads the tool list before anything
+else, so a changed list voids the cache for the whole request. Today
+`tools.getRelevantDefinitions` picks tools per message by keyword, so the list
+can change on every turn. Within a conversation the list becomes sticky: each
+turn sends every tool any message of this conversation has picked so far, in
+catalog order. It changes only when a message first matches a new tool. `/new`,
+resume and `archiveAndReset` start it empty again. The OpenAI-compatible
+servers and Ollama cache a repeated prefix on their own, so the sticky list
+helps them too; they need no markers.
+
+Trimming the history (`maybeCompact`, `emergencyCompact`, `/compact`) changes
+the prefix, so the call after a trim writes the cache again. `maybeCompact`
+already trims in a block (down to 75% of its threshold), so this happens once
+per trim, not every turn.
+
+Whether it works shows in `/usage`: in a conversation's second call, cache read
+should cover the earlier prefix. No test can check that against the live API
+without a key and a charge, so it is a manual check after merging.
+
 ## Tests
 
 Zig unit tests in the files they cover, in the existing style:
@@ -275,6 +339,11 @@ Zig unit tests in the files they cover, in the existing style:
 - `storage.zig`: insert and `sumUsage` by period and session.
 - `prices.zig`: cost of a known call; unknown model → null.
 - `queue.zig`: the new chat commands parse.
+- `protocol.zig`: the three cache breakpoints (last tool, a long system prompt,
+  the last block of the last message, whatever its type), and none on a short
+  system prompt.
+- `tools.zig`: the sticky list grows by a new keyword's tool and keeps the
+  earlier ones in catalog order; a reset empties it.
 
 ## Left to the builder
 
