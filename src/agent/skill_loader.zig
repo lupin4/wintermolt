@@ -60,7 +60,7 @@ pub const RuntimeSkill = struct {
     timeout_ms: u32,
     /// Preferred backend for this skill's subagent ("ollama", "claude", "openai", etc.). Empty = inherit.
     backend: []const u8,
-    /// Preferred model ID (e.g. "gemma2:2b", "nemo:12b", "claude-sonnet-4-20250514"). Empty = inherit.
+    /// Preferred model ID (e.g. "gemma2:2b", "nemo:12b", "claude-sonnet-5-5"). Empty = inherit.
     model: []const u8,
     /// Role/persona system prompt for agent-type skills. Empty = none.
     role_prompt: []const u8,

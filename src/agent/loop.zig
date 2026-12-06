@@ -1034,9 +1034,9 @@ pub const AgentLoop = struct {
             self.backend = .{ .claude = client_mod.Client.init(
                 self.alloc,
                 self.config.api_key,
-                model_name orelse "claude-sonnet-4-20250514",
+                model_name orelse config_mod.default_claude_model,
             ) };
-            stderr.print("[backend] Switched to Claude ({s})\n", .{model_name orelse "claude-sonnet-4-20250514"}) catch {};
+            stderr.print("[backend] Switched to Claude ({s})\n", .{model_name orelse config_mod.default_claude_model}) catch {};
         } else {
             stderr.print("[backend] Unknown: {s}. Free local (no key): ollama (default), kernel, forai · Cloud (API key): claude, openai, deepseek, qwen, gemini\n", .{backend_name}) catch {};
             return error.BackendUnavailable;
@@ -1279,4 +1279,8 @@ pub const AgentLoop = struct {
 test "Backend.stamp: an OpenAI-compatible backend goes by its label, as its answers do" {
     const b: Backend = .{ .openai = .{ .alloc = std.testing.allocator, .api_key = "", .model = "deepseek-chat", .api_url = "", .max_tokens = 1, .label = "deepseek" } };
     try std.testing.expectEqualStrings("deepseek", b.stamp());
+}
+
+test "the default Claude model has a list price" {
+    try std.testing.expect(prices.costMicros(config_mod.default_claude_model, .{ .input = 1_000_000 }) != null);
 }

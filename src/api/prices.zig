@@ -65,7 +65,7 @@ pub fn window(model: []const u8) ?u64 {
     return (lookup(model, 0) orelse return null).window;
 }
 
-test "costMicros: the default Sonnet 4 snapshot at list price" {
+test "costMicros: a dated Sonnet 4 snapshot at list price" {
     try std.testing.expectEqual(@as(?u64, 18_000_000), costMicros("claude-sonnet-4-20250514", .{ .input = 1_000_000, .output = 1_000_000, .reported = true }));
 }
 test "lookup: the longest prefix wins" {
