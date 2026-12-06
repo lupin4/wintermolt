@@ -279,22 +279,28 @@ pub const AgentLoop = struct {
     /// switchBackend re-applies it, so it follows /model.
     pub fn setThink(self: *AgentLoop, level: ?protocol.ThinkLevel) usage.ThinkReply {
         self.think = level;
-        defer if (self.usage_board) |b| b.publish(self.sessionKey(), self.snapshot());
-        const off = if (level) |l| l == .off else false;
         switch (self.backend) {
-            .claude => |*c| {
-                c.think = level;
-                return switch (protocol.claudeThinkForm(c.model)) {
-                    .none => .model_does_not_think,
-                    .adaptive => if (off) .applied_may_still_think else .applied,
-                    .budget => .applied,
-                };
-            },
+            .claude => |*c| c.think = level,
             .openai => |*o| o.reasoning_effort = level,
             .ollama => |*o| o.think = if (level) |l| l != .off else ollama_mod.parseThink(compat.getenv("WINTERMOLT_OLLAMA_THINK")),
-            .kernel, .forai => return .backend_takes_none,
+            .kernel, .forai => {},
         }
-        return .applied;
+        if (self.usage_board) |b| b.publish(self.sessionKey(), self.snapshot());
+        return self.thinkReply();
+    }
+
+    /// What the live backend does with the current /think level.
+    pub fn thinkReply(self: *const AgentLoop) usage.ThinkReply {
+        const off = if (self.think) |l| l == .off else false;
+        return switch (self.backend) {
+            .claude => |c| switch (protocol.claudeThinkForm(c.model)) {
+                .none => .model_does_not_think,
+                .adaptive => if (off) .applied_may_still_think else .applied,
+                .budget => .applied,
+            },
+            .openai, .ollama => .applied,
+            .kernel, .forai => .backend_takes_none,
+        };
     }
 
     /// A new conversation starts its counts from zero.

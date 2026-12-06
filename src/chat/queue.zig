@@ -14,7 +14,7 @@ const control = @import("../agent/control.zig");
 const fsio = @import("../fsio.zig");
 
 /// A chat message that is a wintermolt command rather than text for the model.
-pub const Command = enum { stop, new, status, help, approve };
+pub const Command = enum { stop, new, status, help, approve, usage, context, think };
 
 /// By its first word, OpenClaw's way: "/stop please" stops, "please /stop" is text.
 pub fn command(text: []const u8) ?Command {
@@ -23,6 +23,8 @@ pub fn command(text: []const u8) ?Command {
     const names = [_]struct { []const u8, Command }{
         .{ "/stop", .stop },     .{ "/new", .new },   .{ "/reset", .new },
         .{ "/status", .status }, .{ "/help", .help }, .{ "/approve", .approve },
+        .{ "/stats", .status },  .{ "/usage", .usage }, .{ "/context", .context },
+        .{ "/think", .think },
     };
     for (names) |n| if (std.mem.eql(u8, word, n[0])) return n[1];
     return null;
@@ -32,7 +34,10 @@ pub const help_text =
     \\wintermolt commands:
     \\/stop - stop the reply that is running, and drop your messages still waiting
     \\/new (or /reset) - start this conversation over
-    \\/status - is a reply running, and how many messages wait
+    \\/status - is a reply running, how many messages wait, and this session's model, tokens and cost
+    \\/usage [session|today|week|all] - tokens and cost per model (default today)
+    \\/context - how full the model's context was at the last call
+    \\/think [off|low|medium|high|xhigh|max|default] - how hard the model thinks, for this conversation
     \\/approve <id> allow-once|allow-always|deny - answer a request to run a command
 ;
 
@@ -50,6 +55,8 @@ pub const Job = struct {
     /// The agent's own DM session: MEMORY.md is in its prompt.
     private: bool = false,
     is_new: bool = false,
+    /// /think: applied in turn, as it changes the agent.
+    is_think: bool = false,
 
     pub const Fields = struct {
         platform: []const u8,
@@ -61,6 +68,7 @@ pub const Job = struct {
         session_key: []const u8,
         private: bool = false,
         is_new: bool = false,
+        is_think: bool = false,
     };
 
     pub fn create(gpa: std.mem.Allocator, f: Fields) !*Job {
@@ -80,6 +88,7 @@ pub const Job = struct {
         self.session_key = try a.dupe(u8, f.session_key);
         self.private = f.private;
         self.is_new = f.is_new;
+        self.is_think = f.is_think;
         return self;
     }
 
@@ -288,4 +297,11 @@ test "pop waits for a message, and returns null once the sidecar is gone" {
     q.finish();
     q.close();
     try testing.expect(q.pop() == null);
+}
+
+test "the observability commands parse by first word" {
+    try testing.expectEqual(Command.usage, command("/usage week").?);
+    try testing.expectEqual(Command.context, command("/context").?);
+    try testing.expectEqual(Command.think, command("/think high").?);
+    try testing.expect(command("/thinking") == null);
 }

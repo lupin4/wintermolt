@@ -45,6 +45,8 @@ const tailscale_tool = @import("tools/tailscale.zig");
 const camera = @import("tools/camera.zig");
 const http_tool = @import("tools/http.zig");
 const protocol = @import("api/protocol.zig");
+const usage_mod = @import("agent/usage.zig");
+const storage_mod = @import("agent/storage.zig");
 const setup = @import("setup.zig");
 const export_mod = @import("agent/export.zig");
 const tui = @import("tui.zig");
@@ -435,7 +437,10 @@ pub fn main(init: std.process.Init) !void {
 
         var queue = chat_queue.Queue.init(std.heap.c_allocator);
         defer queue.deinit();
-        var reader: ChatReader = .{ .bridge = &bridge, .policy = &chat_policy, .store = &access_store, .router = &router, .queue = &queue };
+        var board = usage_mod.Board.init(std.heap.c_allocator);
+        defer board.deinit();
+        var reader: ChatReader = .{ .bridge = &bridge, .policy = &chat_policy, .store = &access_store, .router = &router, .queue = &queue, .board = &board };
+        defer if (reader.usage_db) |*d| d.deinit();
         var chat_asker: ChatAsker = .{ .bridge = &bridge };
         control.setAsker(chat_asker.asker());
         const reader_thread = std.Thread.spawn(.{}, ChatReader.run, .{&reader}) catch |e| {
@@ -449,7 +454,7 @@ pub fn main(init: std.process.Init) !void {
             defer queue.finish();
             chat_asker.job = job;
             defer chat_asker.job = null;
-            runChatJob(alloc, &pool, &chat_sessions, &bridge, job);
+            runChatJob(alloc, &pool, &chat_sessions, &bridge, &board, job);
         }
 
         try stderr.writeAll("[wintermolt] Chat sidecar exited\n");
@@ -467,6 +472,7 @@ pub fn main(init: std.process.Init) !void {
         var token_hex: [32]u8 = undefined;
         const token = serverSecret(stderr, "web", "WINTERMOLT_WEB_TOKEN", &token_hex);
 
+        agent.setSessionKey("web") catch {};
         var web_cmds: WebCommands = .{ .agent = &agent, .alloc = alloc, .session_mgr = &session_mgr };
         var bridge: web_bridge.WebBridge = .{ .agent = &agent, .commands = web_cmds.commands() };
         control.setAsker(bridge.asker());
@@ -518,6 +524,7 @@ pub fn main(init: std.process.Init) !void {
         const host = compat.getenv("WINTERMOLT_GATEWAY_HOST") orelse "127.0.0.1";
         var key_hex: [32]u8 = undefined;
         const key = serverSecret(stderr, "gateway", "WINTERMOLT_GATEWAY_KEY", &key_hex);
+        agent.setSessionKey("gateway") catch {};
         var gw_agent: GatewayAgent = .{ .agent = &agent };
         var srv = gateway_server.Server.init(std.heap.c_allocator, host, port, key, gw_agent.api()) catch |e| {
             try stderr.print("[gateway] Cannot listen on {s}:{d}: {s}\n", .{ host, port, @errorName(e) });
@@ -687,8 +694,20 @@ fn dispatchCommand(
         try handleScreenshot(agent, alloc, stdout, stderr, prompt);
         return .handled;
     }
-    if (std.mem.eql(u8, trimmed, "/stats")) {
-        try handleStats(agent, stdout);
+    if (std.mem.eql(u8, trimmed, "/status") or std.mem.eql(u8, trimmed, "/stats")) {
+        try usage_mod.writeStatus(stdout, agent.snapshot());
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/usage") or std.mem.startsWith(u8, trimmed, "/usage ")) {
+        try handleUsage(agent, alloc, stdout, std.mem.trim(u8, trimmed[6..], " \t"));
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/context")) {
+        try usage_mod.writeContext(stdout, agent.snapshot());
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/think") or std.mem.startsWith(u8, trimmed, "/think ")) {
+        try handleThink(agent, stdout, std.mem.trim(u8, trimmed[6..], " \t"));
         return .handled;
     }
     if (std.mem.eql(u8, trimmed, "/compact")) {
@@ -832,12 +851,27 @@ const ChatReader = struct {
     store: *chat_access.Store,
     router: *router_mod.Router,
     queue: *chat_queue.Queue,
+    /// What the main thread published after each call: /status and /context.
+    board: *usage_mod.Board,
+    /// /usage's own read-only connection (WAL allows it beside the writer);
+    /// opened at the first /usage, null when that failed.
+    usage_db: ?storage_mod.Storage = null,
+    usage_db_tried: bool = false,
 
     fn run(self: *ChatReader) void {
         defer self.queue.close();
         while (self.bridge.readMessage()) |msg| self.handle(msg) catch |e| {
             stdio.stderr().print("[chat] {s}:{s}: {s}\n", .{ msg.platform, msg.from, @errorName(e) }) catch {};
         };
+    }
+
+    fn answerUsage(self: *ChatReader, msg: chat_bridge.ChatMessage, session_key: []const u8) void {
+        var buf: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+        defer buf.deinit();
+        chatUsageText(self, &buf.writer, std.heap.c_allocator, msg.text, session_key) catch |e| {
+            return self.reply(msg, @errorName(e));
+        };
+        self.reply(msg, buf.written());
     }
 
     fn reply(self: *ChatReader, msg: chat_bridge.ChatMessage, text: []const u8) void {
@@ -910,12 +944,24 @@ const ChatReader = struct {
                 return self.reply(msg, if (r.was_running) "Stopped." else if (r.dropped > 0) "Dropped your waiting messages." else "Nothing is running.");
             },
             .status => {
-                var buf: [96]u8 = undefined;
-                return self.reply(msg, std.fmt.bufPrint(&buf, "{s} Messages waiting: {d}.", .{
+                var buf: [1024]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&buf);
+                w.print("{s} Messages waiting: {d}.\n", .{
                     if (self.queue.isRunning(session_key)) "Working on your reply." else "Not working on your reply.",
                     self.queue.waiting(),
-                }) catch "?");
+                }) catch {};
+                if (self.board.get(session_key)) |snap| usage_mod.writeStatus(&w, snap) catch {} else w.writeAll("no call yet") catch {};
+                return self.reply(msg, w.buffered());
             },
+            .context => {
+                var buf: [512]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&buf);
+                usage_mod.writeContext(&w, self.board.get(session_key) orelse .{}) catch {};
+                return self.reply(msg, w.buffered());
+            },
+            .usage => return self.answerUsage(msg, session_key),
+            // Waits its turn: it changes the agent a reply may be using.
+            .think => {},
             .help => return self.reply(msg, chat_queue.help_text),
             .approve => {
                 const a = control.parseApprove(msg.text) orelse
@@ -946,6 +992,7 @@ const ChatReader = struct {
             // out of groups and per-peer sessions (agent/workspace.zig).
             .private = std.mem.eql(u8, session_key, route.agent_id),
             .is_new = is_new,
+            .is_think = chat_queue.command(msg.text) == .think,
         });
         if (!try self.queue.push(job)) {
             job.destroy();
@@ -955,6 +1002,27 @@ const ChatReader = struct {
     }
 };
 
+/// /usage in chat: this session's rows from the read-only connection; the
+/// published totals when the database cannot be opened.
+fn chatUsageText(self: *ChatReader, w: *std.Io.Writer, gpa: std.mem.Allocator, text: []const u8, session_key: []const u8) !void {
+    var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    _ = it.next(); // /usage
+    const period = usage_mod.Period.parse(it.next() orelse "") orelse return w.writeAll("Use: /usage [session|today|week|all]");
+    const snap = self.board.get(session_key) orelse usage_mod.Snapshot{};
+    if (!self.usage_db_tried) {
+        self.usage_db_tried = true;
+        self.usage_db = storage_mod.Storage.openReadOnly(gpa) catch null;
+    }
+    const db = if (self.usage_db) |*d| d else return usage_mod.writeUsageNoHistory(w, period, snap.totals);
+    const filter: usage_mod.Filter = if (period == .session)
+        (if (snap.conversationId().len > 0) .{ .conversation = snap.conversationId() } else return usage_mod.writeUsage(w, "session", &.{}))
+    else
+        .{ .session_key = session_key };
+    const rows = try db.sumUsage(gpa, period.since(fsio.timestamp()), filter);
+    defer storage_mod.freeModelTotals(gpa, rows);
+    try usage_mod.writeUsage(w, @tagName(period), rows);
+}
+
 /// One queued chat message, answered. On the main thread, the only one that
 /// touches the agents.
 fn runChatJob(
@@ -962,6 +1030,7 @@ fn runChatJob(
     pool: *pool_mod.AgentPool,
     chat_sessions: *session_mod.SessionManager,
     bridge: *chat_bridge.ChatBridge,
+    board: *usage_mod.Board,
     job: *const chat_queue.Job,
 ) void {
     const stderr = stdio.stderr();
@@ -971,6 +1040,8 @@ fn runChatJob(
         return;
     };
     agent.private = job.private;
+    agent.usage_board = board;
+    if (!std.mem.eql(u8, agent.sessionKey(), job.session_key)) agent.setSessionKey(job.session_key) catch {};
     const reply_to = struct {
         fn send(b: *chat_bridge.ChatBridge, j: *const chat_queue.Job, text: []const u8) void {
             // To the conversation, not the person: in a group, `from` is a
@@ -984,6 +1055,12 @@ fn runChatJob(
     if (job.is_new) {
         agent.archiveAndReset();
         return reply_to(bridge, job, "New conversation.");
+    }
+    if (job.is_think) {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        handleThink(agent, &w, std.mem.trim(u8, job.text[std.mem.indexOf(u8, job.text, "/think").? + 6 ..], " \t\r\n")) catch {};
+        return reply_to(bridge, job, w.buffered());
     }
     if (agent.conversation_id == null) agent.startConversation();
     if (chat_sessions.getOrCreateSession(job.agent_id, job.platform, job.channel, job.from) catch null) |sid| {
@@ -1556,17 +1633,26 @@ fn handleScreenshot(agent: *loop_mod.AgentLoop, alloc: std.mem.Allocator, w: any
     try agent.processInputImage(prompt, .{ .media_type = capture_result.media_type, .data = capture_result.data });
 }
 
-fn handleStats(agent: *const loop_mod.AgentLoop, w: anytype) !void {
-    const info = agent.getBackendInfo();
-    try w.writeAll("Wintermolt Stats\n");
-    try w.writeAll("════════════════\n");
-    try w.print("  Backend:     {s}\n", .{info.name});
-    try w.print("  Model:       {s}\n", .{info.model});
-    try w.print("  Messages:    {d}\n", .{agent.history.getMessages().len});
-    try w.print("  Tokens:      ~{d}\n", .{agent.history.approx_tokens});
-    try w.print("  Sequence:    {d}\n", .{agent.message_sequence});
-    if (agent.conversation_id) |id|
-        try w.print("  Conversation: {s}\n", .{id});
+/// /usage [session|today|week|all]: from the history database, or this
+/// session's own totals when history is off.
+fn handleUsage(agent: *loop_mod.AgentLoop, alloc: std.mem.Allocator, w: anytype, arg: []const u8) !void {
+    const period = usage_mod.Period.parse(arg) orelse return w.writeAll("Use: /usage [session|today|week|all]\n");
+    const s = if (agent.storage) |*s| s else return usage_mod.writeUsageNoHistory(w, period, agent.session_totals);
+    const filter: usage_mod.Filter = if (period == .session)
+        .{ .conversation = agent.usage_conversation_id orelse agent.conversation_id orelse return usage_mod.writeUsage(w, "session", &.{}) }
+    else
+        .all;
+    const rows = try s.sumUsage(alloc, period.since(fsio.timestamp()), filter);
+    defer storage_mod.freeModelTotals(alloc, rows);
+    try usage_mod.writeUsage(w, @tagName(period), rows);
+}
+
+/// /think [level|default]: with no level, the current one and what the backend does with it.
+fn handleThink(agent: *loop_mod.AgentLoop, w: anytype, arg: []const u8) !void {
+    if (arg.len == 0) return usage_mod.writeThinkReply(w, agent.think, agent.thinkReply());
+    const level: ?protocol.ThinkLevel = if (std.mem.eql(u8, arg, "default")) null else protocol.ThinkLevel.parse(arg) orelse
+        return w.writeAll("Use: /think off|low|medium|high|xhigh|max|default\n");
+    try usage_mod.writeThinkReply(w, level, agent.setThink(level));
 }
 
 fn handleConstitution(agent: *loop_mod.AgentLoop, alloc: std.mem.Allocator, w: anytype, _stderr: anytype, arg: []const u8) !void {
@@ -2032,7 +2118,10 @@ fn printHelp(w: anytype) !void {
         \\  /image <file> [prompt] — Attach an image file (drag it in for the path)
         \\  /screenshot    — Capture screen and describe it
         \\  /skill [name] [input] — List SKILL.md skills, or have the model use one
-        \\  /stats         — Show session statistics
+        \\  /status        — Backend, model, think level, this session's tokens and cost (/stats too)
+        \\  /usage [session|today|week|all] — Tokens and cost per model (default today)
+        \\  /context       — How full the context was at the last call
+        \\  /think [off|low|medium|high|xhigh|max|default] — How hard the model thinks
         \\  /compact       — Compact conversation history
         \\  /constitution  — View/reload system prompt
         \\  /export [fmt]  — Export conversation (jsonl, csv)

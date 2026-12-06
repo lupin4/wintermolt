@@ -593,3 +593,8 @@ test "/think wire: unset with thinking in history still sends adaptive and block
     // off is off, history or not (spec §5).
     try std.testing.expect(claudeThinking("claude-opus-5-5", .off, true).kind == .none);
 }
+
+test "ThinkLevel.parse takes the tag names only" {
+    try std.testing.expectEqual(@as(?ThinkLevel, .xhigh), ThinkLevel.parse("xhigh"));
+    try std.testing.expectEqual(@as(?ThinkLevel, null), ThinkLevel.parse("bogus"));
+}

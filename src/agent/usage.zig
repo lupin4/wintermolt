@@ -201,6 +201,132 @@ pub const Board = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// What the commands print. `w` is any writer with writeAll and print.
+// ---------------------------------------------------------------------------
+
+/// "~" marks a number estimated at 3 characters a token.
+fn writeTokens(w: anytype, n: u64, estimated: bool) !void {
+    if (estimated) try w.writeAll("~");
+    try writeCount(w, n);
+}
+
+fn writeCount(w: anytype, n: u64) !void {
+    if (n < 1000) return w.print("{d}", .{n});
+    try writeCount(w, n / 1000);
+    try w.print(",{d:0>3}", .{n % 1000});
+}
+
+fn writeCost(w: anytype, micros: u64) !void {
+    try w.print("${d}.{d:0>4}", .{ micros / 1_000_000, (micros % 1_000_000) / 100 });
+}
+
+/// Calls, tokens and cost; `local` prints "local" for the cost.
+fn writeTotals(w: anytype, t: Totals, local: bool) !void {
+    const est = t.estimated_calls > 0;
+    try w.print("{d} call{s}, in ", .{ t.calls, if (t.calls == 1) "" else "s" });
+    try writeTokens(w, t.input, est);
+    try w.writeAll(", out ");
+    try writeTokens(w, t.output, est);
+    try w.writeAll(", cache read ");
+    try writeCount(w, t.cache_read);
+    try w.writeAll(" write ");
+    try writeCount(w, t.cache_write);
+    try w.writeAll(", ");
+    if (local) return w.writeAll("local");
+    if (t.calls > 0 and t.unpriced_calls == t.calls) return w.writeAll("n/a");
+    try writeCost(w, t.cost_micros);
+    if (t.unpriced_calls > 0) try w.print(" (+{d} unpriced)", .{t.unpriced_calls});
+}
+
+fn plus(a: Totals, b: Totals) Totals {
+    var r = a;
+    inline for (std.meta.fields(Totals)) |f| @field(r, f.name) += @field(b, f.name);
+    return r;
+}
+
+/// /usage: one line per model, then the total.
+pub fn writeUsage(w: anytype, label: []const u8, rows: []const ModelTotals) !void {
+    if (rows.len == 0) return w.print("{s}: no calls\n", .{label});
+    try w.print("{s}:\n", .{label});
+    var total: Totals = .{};
+    var all_local = true;
+    for (rows) |r| {
+        const local = isLocal(r.backend);
+        all_local = all_local and local;
+        try w.print("  {s} {s}: ", .{ r.backend, r.model });
+        try writeTotals(w, r.t, local);
+        try w.writeAll("\n");
+        total = plus(total, r.t);
+    }
+    try w.writeAll("total: ");
+    try writeTotals(w, total, all_local);
+    try w.writeAll("\n");
+}
+
+/// /usage with no history database: the session's own totals.
+pub fn writeUsageNoHistory(w: anytype, period: Period, totals: Totals) !void {
+    if (period != .session) try w.writeAll("history is off; only this session is counted:\n");
+    if (totals.calls == 0) return w.writeAll("session: no calls\n");
+    try w.writeAll("session: ");
+    try writeTotals(w, totals, false);
+    try w.writeAll("\n");
+}
+
+/// One line: the last call's prompt against the model's window.
+pub fn writeContextLine(w: anytype, snap: Snapshot) !void {
+    const l = snap.last;
+    if (!l.made) return w.writeAll("context: no call yet\n");
+    try w.writeAll("context ");
+    try writeTokens(w, l.input_total, !l.reported);
+    if (l.window) |win| if (win > 0) {
+        try w.writeAll(" / ");
+        try writeCount(w, win);
+        return w.print(" ({d}%)\n", .{(l.input_total * 100 + win / 2) / win});
+    };
+    try w.writeAll(" (window unknown)\n");
+}
+
+/// /context: the line, then the prompt split by the characters of each part.
+pub fn writeContext(w: anytype, snap: Snapshot) !void {
+    try writeContextLine(w, snap);
+    const l = snap.last;
+    const chars = l.system_chars + l.tool_chars + l.history_chars;
+    if (!l.made or chars == 0) return;
+    const parts = [_]struct { usize, []const u8 }{ .{ l.system_chars, " system prompt, " }, .{ l.tool_chars, " tool definitions, " }, .{ l.history_chars, " history" } };
+    try w.writeAll("  ");
+    for (parts) |p| {
+        try w.writeAll("~");
+        try writeCount(w, l.input_total * p[0] / chars);
+        try w.writeAll(p[1]);
+    }
+    try w.writeAll(" (an estimate, split by characters)\n");
+}
+
+/// /status: what answers, at what think level, this session so far.
+pub fn writeStatus(w: anytype, snap: Snapshot) !void {
+    try w.print("backend: {s}\nmodel: {s}\nthink: {s}\nsession: ", .{ snap.backend(), snap.model(), if (snap.think) |t| @tagName(t) else "default" });
+    const t = snap.totals;
+    if (t.calls == 0) {
+        try w.writeAll("no calls\n");
+    } else {
+        try writeTotals(w, t, isLocal(snap.backend()) and t.cost_micros == 0 and t.unpriced_calls == 0);
+        try w.writeAll("\n");
+    }
+    try writeContextLine(w, snap);
+    if (snap.conversationId().len > 0) try w.print("conversation: {s}\n", .{snap.conversationId()});
+}
+
+pub fn writeThinkReply(w: anytype, level: ?protocol.ThinkLevel, reply: ThinkReply) !void {
+    const name = if (level) |l| @tagName(l) else "default";
+    switch (reply) {
+        .applied => try w.print("think: {s}\n", .{name}),
+        .applied_may_still_think => try w.writeAll("think: off. This model may think anyway; /think low keeps it short.\n"),
+        .model_does_not_think => try w.print("think: {s}. This model does not think; the level applies once you switch to one that does.\n", .{name}),
+        .backend_takes_none => try w.print("think: {s}. This backend takes no thinking setting; the level applies once you switch.\n", .{name}),
+    }
+}
+
 test "makeRow: the backend that answered, local at no cost" {
     const r = makeRow(100, "c1", "repl", "ollama", "qwen3:8b", .{ .input = 900, .output = 40, .reported = true });
     try std.testing.expectEqualStrings("ollama", r.backend);
@@ -242,4 +368,90 @@ test "Board: get returns the published copy, independent of the publisher's memo
     try std.testing.expectEqualStrings("claude-sonnet-4-6", got.model());
     try std.testing.expectEqual(@as(u64, 2), got.totals.calls);
     try std.testing.expect(board.get("k2") == null);
+}
+
+fn testOut(buf: []u8) std.Io.Writer {
+    return .fixed(buf);
+}
+
+fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+test "writeUsage: local, unpriced and estimated rows read as such" {
+    var b = "ollama".*;
+    var m = "qwen3:8b".*;
+    var b2 = "openai".*;
+    var m2 = "gpt-4o".*;
+    var b3 = "claude".*;
+    var m3 = "claude-sonnet-4-6".*;
+    const rows = [_]ModelTotals{
+        .{ .backend = &b3, .model = &m3, .t = .{ .calls = 1, .input = 1200, .output = 40, .cost_micros = 12_340 } },
+        .{ .backend = &b, .model = &m, .t = .{ .calls = 2, .input = 1800, .output = 80, .estimated_calls = 1 } },
+        .{ .backend = &b2, .model = &m2, .t = .{ .calls = 1, .input = 10, .output = 2, .unpriced_calls = 1 } },
+    };
+    var arr: [2048]u8 = undefined;
+    var w = testOut(&arr);
+    try writeUsage(&w, "today", &rows);
+    const out = w.buffered();
+    try std.testing.expect(has(out, "$0.0123"));
+    try std.testing.expect(has(out, "local"));
+    try std.testing.expect(has(out, "n/a"));
+    try std.testing.expect(has(out, "in ~1,800"));
+    try std.testing.expect(has(out, "in 1,200"));
+    try std.testing.expect(has(out, "total: 4 calls"));
+
+    var arr2: [256]u8 = undefined;
+    var w2 = testOut(&arr2);
+    try writeUsage(&w2, "today", &.{});
+    try std.testing.expect(has(w2.buffered(), "no calls"));
+}
+
+test "writeContext: no call yet, and an unknown window prints no percent" {
+    var arr: [512]u8 = undefined;
+    var w = testOut(&arr);
+    try writeContext(&w, .{});
+    try std.testing.expect(has(w.buffered(), "no call yet"));
+
+    var snap: Snapshot = .{ .last = .{ .made = true, .reported = true, .input_total = 41_230, .window = 200_000, .system_chars = 100, .tool_chars = 100, .history_chars = 200 } };
+    var arr2: [512]u8 = undefined;
+    var w2 = testOut(&arr2);
+    try writeContext(&w2, snap);
+    try std.testing.expect(has(w2.buffered(), "41,230 / 200,000 (21%)"));
+    try std.testing.expect(has(w2.buffered(), "~20,615 history"));
+    try std.testing.expect(has(w2.buffered(), "estimate"));
+
+    snap.last.window = null;
+    var arr3: [512]u8 = undefined;
+    var w3 = testOut(&arr3);
+    try writeContextLine(&w3, snap);
+    try std.testing.expect(has(w3.buffered(), "41,230") and !has(w3.buffered(), "%"));
+}
+
+test "writeStatus: think level shows 'default' when unset" {
+    var snap: Snapshot = .{};
+    snap.setStrings("claude", "claude-sonnet-4-6", "c-1");
+    var arr: [1024]u8 = undefined;
+    var w = testOut(&arr);
+    try writeStatus(&w, snap);
+    try std.testing.expect(has(w.buffered(), "think: default"));
+    try std.testing.expect(has(w.buffered(), "claude-sonnet-4-6"));
+    try std.testing.expect(has(w.buffered(), "c-1"));
+    snap.think = .high;
+    var arr2: [1024]u8 = undefined;
+    var w2 = testOut(&arr2);
+    try writeStatus(&w2, snap);
+    try std.testing.expect(has(w2.buffered(), "think: high"));
+}
+
+test "writeUsageNoHistory: says history is off, except for the session" {
+    const t: Totals = .{ .calls = 3, .input = 100, .output = 10 };
+    var arr: [512]u8 = undefined;
+    var w = testOut(&arr);
+    try writeUsageNoHistory(&w, .week, t);
+    try std.testing.expect(has(w.buffered(), "history is off") and has(w.buffered(), "3 calls"));
+    var arr2: [512]u8 = undefined;
+    var w2 = testOut(&arr2);
+    try writeUsageNoHistory(&w2, .session, t);
+    try std.testing.expect(!has(w2.buffered(), "history is off") and has(w2.buffered(), "3 calls"));
 }
