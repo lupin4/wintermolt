@@ -2146,6 +2146,7 @@ test {
     _ = @import("api/openai_sse.zig");
     _ = @import("api/protocol.zig");
     _ = @import("api/sse.zig");
+    _ = @import("agent/tools.zig");
     _ = @import("tools/browser.zig");
 }
 

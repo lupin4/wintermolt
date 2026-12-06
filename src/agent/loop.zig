@@ -97,6 +97,10 @@ pub const AgentLoop = struct {
     perspective_callback: ?*const fn ([]const u8) void,
     web_message_id: ?[]const u8,
 
+    /// The tools this conversation has been offered (tools.StickySet); it
+    /// only grows, so the prompt cache survives from turn to turn.
+    sticky_tools: tools.StickySet = .{},
+
     /// A voice conversation pauses between turns, so keep a local model loaded
     /// 30 minutes rather than Ollama's 5 (unless WINTERMOLT_OLLAMA_KEEP_ALIVE
     /// says otherwise), and start loading it now so the reply never waits for
@@ -287,6 +291,7 @@ pub const AgentLoop = struct {
         const turns = try storage_mod.textTurns(self.alloc, saved);
         defer storage_mod.freeTurns(self.alloc, turns);
         try self.loadTurns(turns);
+        self.sticky_tools.clear();
         self.conversation_id = try s.alloc.dupe(u8, conv_id);
         self.message_sequence = @intCast(saved[saved.len - 1].sequence_num + 1);
     }
@@ -295,6 +300,7 @@ pub const AgentLoop = struct {
     pub fn archiveAndReset(self: *AgentLoop) void {
         self.history.deinit();
         self.history = history_mod.History.init(self.alloc);
+        self.sticky_tools.clear();
         self.startConversation();
         self.message_sequence = 0;
     }
@@ -357,7 +363,7 @@ pub const AgentLoop = struct {
         // request that declares tools, and every client omits the field when
         // the list is empty.
         const relevant_tools: []const protocol.ToolDefinition = if (self.config.tools_enabled)
-            tools.getRelevantDefinitions(user_text, image != null)
+            tools.getStickyDefinitions(&self.sticky_tools, user_text, image != null)
         else
             &.{};
 
