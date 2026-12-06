@@ -841,6 +841,8 @@ wintermolt (one native binary, 1.9–14 MB)
 
 Config file: `~/.wintermolt/.env` (created by `wintermolt --setup`)
 
+On Windows, `powershell -ExecutionPolicy Bypass -File scripts\set-key.ps1` checks and saves an Anthropic key.
+
 ---
 
 <p align="center">

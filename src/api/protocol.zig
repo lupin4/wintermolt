@@ -113,6 +113,7 @@ pub const StopReason = enum {
     tool_use,
     max_tokens,
     stop_sequence,
+    refusal,
     unknown,
 
     pub fn fromString(s: []const u8) StopReason {
@@ -120,6 +121,7 @@ pub const StopReason = enum {
         if (std.mem.eql(u8, s, "tool_use")) return .tool_use;
         if (std.mem.eql(u8, s, "max_tokens")) return .max_tokens;
         if (std.mem.eql(u8, s, "stop_sequence")) return .stop_sequence;
+        if (std.mem.eql(u8, s, "refusal")) return .refusal;
         return .unknown;
     }
 };
@@ -156,14 +158,15 @@ pub fn claudeThinkForm(model: []const u8) ClaudeThinkForm {
 
 /// What a Claude request says about thinking.
 pub const ThinkingWire = struct {
-    kind: enum { none, adaptive, budget } = .none,
+    kind: enum { none, adaptive, budget, between_tools } = .none,
     effort: ?ThinkLevel = null,
     budget_tokens: u32 = 0,
 };
 
 /// The thinking fields for `model` at `level`. Unset with thinking already in
 /// the history still sends adaptive, so block_binding can drop a block a
-/// trimmed history invalidated (spec §6); `off` sends nothing (spec §5).
+/// trimmed history invalidated (spec §6); `off` sends nothing (spec §5), but
+/// for Sonnet 5.5, which thinks unless told between_tools.
 pub fn claudeThinking(model: []const u8, level: ?ThinkLevel, history_has_thinking: bool) ThinkingWire {
     switch (claudeThinkForm(model)) {
         .none => return .{},
@@ -174,18 +177,25 @@ pub fn claudeThinking(model: []const u8, level: ?ThinkLevel, history_has_thinkin
             .high, .xhigh, .max => .{ .kind = .budget, .budget_tokens = 16000 },
         },
         .adaptive => {
-            if (level) |l| return if (l == .off) .{} else .{ .kind = .adaptive, .effort = l };
+            if (level) |l| return if (l != .off) .{ .kind = .adaptive, .effort = l } else if (takesBetweenTools(model)) .{ .kind = .between_tools } else .{};
             return if (history_has_thinking) .{ .kind = .adaptive } else .{};
         },
     }
 }
 
+/// The one model whose thinking is turned off with between_tools; every other
+/// model answers it with a 400.
+fn takesBetweenTools(model: []const u8) bool {
+    return std.mem.startsWith(u8, model, "claude-sonnet-5-5");
+}
+
 /// The level the Claude request uses. `off` turns into unset once the model
 /// has produced thinking while off: it thinks regardless, unset is what off
 /// already does on the wire for it, and unset keeps block_binding (spec §6).
-pub fn claudeLevel(level: ?ThinkLevel, thought_while_off: bool) ?ThinkLevel {
+/// Not on Sonnet 5.5: its thinking blocks while off are short progress notes.
+pub fn claudeLevel(model: []const u8, level: ?ThinkLevel, thought_while_off: bool) ?ThinkLevel {
     const l = level orelse return null;
-    return if (l == .off and thought_while_off) null else l;
+    return if (l == .off and thought_while_off and !takesBetweenTools(model)) null else l;
 }
 
 /// 64000 on 4.6 and later, /think set or not: they all allow 128K out, and the
@@ -215,6 +225,8 @@ pub const Response = struct {
     /// answer names the fallback, not the backend that was asked.
     backend: []const u8 = "",
     model: []const u8 = "",
+    /// What to tell the user when stop_reason is refusal.
+    refusal: []const u8 = "",
 
     pub fn init(alloc: Allocator) Response {
         return .{ .alloc = alloc };
@@ -269,6 +281,7 @@ pub fn serializeRequest(
             try w.writeAll(",\"thinking\":{\"type\":\"adaptive\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}");
             if (thinking.effort) |e| try w.print(",\"output_config\":{{\"effort\":\"{s}\"}}", .{@tagName(e)});
         },
+        .between_tools => try w.writeAll(",\"thinking\":{\"type\":\"between_tools\"}"),
         .budget => try w.print(",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}}}", .{thinking.budget_tokens}),
     }
 
@@ -276,7 +289,9 @@ pub fn serializeRequest(
     try w.writeAll(",\"messages\":[");
     for (messages, 0..) |msg, mi| {
         if (mi > 0) try w.writeByte(',');
-        try serializeMessage(w, msg, mi == messages.len - 1);
+        // between_tools refuses block_binding, and this history gets edited, so
+        // past thinking is left out: Claude allows none of it, or all unedited.
+        try serializeMessage(w, msg, mi == messages.len - 1, thinking.kind == .between_tools);
     }
     try w.writeByte(']');
 
@@ -306,13 +321,17 @@ pub fn serializeRequest(
 /// `cache_tail` puts the history's prompt-cache breakpoint on the message's
 /// last block: the next request reads everything up to it at the cache rate.
 /// Each block below leaves its object open; the loop closes it.
-fn serializeMessage(w: anytype, msg: Message, cache_tail: bool) !void {
+fn serializeMessage(w: anytype, msg: Message, cache_tail: bool, omit_thinking: bool) !void {
     try w.writeAll("{\"role\":\"");
     try w.writeAll(msg.role.toString());
     try w.writeAll("\",\"content\":[");
 
+    var first = true;
     for (msg.content.items, 0..) |block, bi| {
-        if (bi > 0) try w.writeByte(',');
+        const is_thinking = block == .thinking or block == .redacted_thinking;
+        if (is_thinking and omit_thinking) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
         switch (block) {
             .text => |text| {
                 try w.writeAll("{\"type\":\"text\",\"text\":\"");
@@ -386,8 +405,7 @@ fn serializeMessage(w: anytype, msg: Message, cache_tail: bool) !void {
             },
         }
         // A thinking block cannot carry cache_control.
-        const cacheable = block != .thinking and block != .redacted_thinking;
-        if (cache_tail and cacheable and bi == msg.content.items.len - 1) {
+        if (cache_tail and !is_thinking and bi == msg.content.items.len - 1) {
             try w.writeAll(",\"cache_control\":{\"type\":\"ephemeral\"}");
         }
         try w.writeByte('}');
@@ -619,9 +637,31 @@ test "isContextOverflow: Anthropic's max_tokens wording, llama.cpp and Qwen" {
 }
 
 test "claudeLevel: off becomes unset once the model has thought while off" {
-    try std.testing.expectEqual(@as(?ThinkLevel, null), claudeLevel(.off, true));
-    try std.testing.expectEqual(@as(?ThinkLevel, .off), claudeLevel(.off, false));
-    try std.testing.expectEqual(@as(?ThinkLevel, .high), claudeLevel(.high, true));
+    const opus = "claude-opus-5-5";
+    try std.testing.expectEqual(@as(?ThinkLevel, null), claudeLevel(opus, .off, true));
+    try std.testing.expectEqual(@as(?ThinkLevel, .off), claudeLevel(opus, .off, false));
+    try std.testing.expectEqual(@as(?ThinkLevel, .high), claudeLevel(opus, .high, true));
     // Then a history with thinking gets block_binding, as unset does.
-    try std.testing.expect(claudeThinking("claude-opus-5-5", claudeLevel(.off, true), true).kind == .adaptive);
+    try std.testing.expect(claudeThinking(opus, claudeLevel(opus, .off, true), true).kind == .adaptive);
+    // Sonnet 5.5's notes between tool calls arrive as thinking; off stays off.
+    try std.testing.expectEqual(@as(?ThinkLevel, .off), claudeLevel("claude-sonnet-5-5", .off, true));
+}
+
+test "/think off on Sonnet 5.5: between_tools on its own, and past thinking is left out" {
+    const alloc = std.testing.allocator;
+    const model = "claude-sonnet-5-5";
+    const wire = claudeThinking(model, .off, true);
+    var reply = Message{ .role = .assistant };
+    defer reply.content.deinit(alloc);
+    try reply.content.append(alloc, .{ .thinking = .{ .thinking = "note", .signature = "sig" } });
+    try reply.content.append(alloc, .{ .text = "a" });
+    try reply.content.append(alloc, .{ .redacted_thinking = "ZZ" });
+    try reply.content.append(alloc, .{ .text = "b" });
+    const body = try serializeRequest(alloc, model, "", &.{reply}, &.{}, claudeMaxTokens(model, 8192, wire), wire);
+    defer alloc.free(body);
+    try std.testing.expect(contains(body, ",\"thinking\":{\"type\":\"between_tools\"},\"messages\""));
+    try std.testing.expect(contains(body, "\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\""));
+    // Any other level keeps it; only Sonnet 5.5 takes between_tools.
+    try std.testing.expect(claudeThinking(model, .low, true).kind == .adaptive);
+    try std.testing.expect(claudeThinking("claude-sonnet-5", .off, true).kind == .none);
 }

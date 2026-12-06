@@ -87,7 +87,8 @@ pub const AgentLoop = struct {
     /// or the retry after compacting did. The error is already on stderr; `-e`
     /// turns this into its exit status, the only thing a script can check.
     turn_failed: bool = false,
-    /// Why, when turn_failed: an error name, for a caller with no stderr (--web).
+    /// Why, when turn_failed: an error name, or Claude's refusal, for a caller
+    /// with no stderr (--web).
     turn_error: []const u8 = "",
 
     /// The local CLI or the owner's main DM session: MEMORY.md is in its
@@ -313,7 +314,7 @@ pub const AgentLoop = struct {
         return switch (self.backend) {
             .claude => |c| switch (protocol.claudeThinkForm(c.model)) {
                 .none => .model_does_not_think,
-                .adaptive => if (off) .applied_may_still_think else .applied,
+                .adaptive => if (off and protocol.claudeThinking(c.model, .off, false).kind == .none) .applied_may_still_think else .applied,
                 .budget => .applied,
             },
             .openai, .ollama => .applied,
@@ -511,6 +512,7 @@ pub const AgentLoop = struct {
                     };
                     defer retry_resp.deinit();
                     try stdout.writeByte('\n');
+                    if (retry_resp.stop_reason == .refusal) return self.refuseTurn(&retry_resp);
                     try self.history.addAssistantResponse(&retry_resp);
                     self.history.evictImages();
                     if (self.storage) |*s| {
@@ -525,7 +527,7 @@ pub const AgentLoop = struct {
                             try self.executeTools(&retry_resp, stdout);
                             continue;
                         },
-                        .unknown => return,
+                        .refusal, .unknown => return,
                     }
                 }
                 self.turn_failed = true;
@@ -536,6 +538,8 @@ pub const AgentLoop = struct {
             defer response.deinit();
 
             try stdout.writeByte('\n');
+
+            if (response.stop_reason == .refusal) return self.refuseTurn(&response);
 
             // A reply with no text and no tool call (qwen3 can spend its whole
             // turn thinking, e.g. over a skill it means to use) printed nothing
@@ -611,7 +615,7 @@ pub const AgentLoop = struct {
                 .tool_use => {
                     try self.executeTools(&response, stdout);
                 },
-                .unknown => {
+                .refusal, .unknown => {
                     try stderr.writeAll("[Warning] Unknown stop reason from API\n");
                     return;
                 },
@@ -627,6 +631,20 @@ pub const AgentLoop = struct {
         self.turn_failed = true;
         self.turn_error = "Stopped";
         try stdio.stderr().writeAll("\n[Stopped]\n");
+    }
+
+    /// Claude declined. The turn leaves the history, or the next message would
+    /// be declined with it. A captured reply (--chat, a subagent) becomes the
+    /// refusal: Anthropic says to discard what came before it.
+    fn refuseTurn(self: *AgentLoop, resp: *const protocol.Response) !void {
+        self.turn_failed = true;
+        self.turn_error = resp.refusal;
+        self.history.dropLastTurn();
+        if (self.capture_buf) |buf| {
+            buf.clearRetainingCapacity();
+            try buf.appendSlice(self.alloc, resp.refusal);
+        }
+        try stdio.stderr().print("[Error] {s}\nThat message is out of the conversation. Reword it, or switch with /model.\n", .{resp.refusal});
     }
 
     /// Process input with web UI context (message ID for events).

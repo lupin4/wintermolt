@@ -74,6 +74,8 @@ pub const StreamParser = struct {
     stream_failed: bool = false,
     /// That event's message, owned. Optional — stream_failed stands on its own.
     stream_error: ?[]u8 = null,
+    /// Owned: what to tell the user when the stop reason is refusal.
+    refusal: ?[]u8 = null,
     /// The first bytes of the body as sent. An error body is JSON, not SSE, and
     /// the line buffer is cleared at its newline; httpErrorText reads it here.
     raw_head: ArrayList(u8) = .empty,
@@ -114,6 +116,7 @@ pub const StreamParser = struct {
         self.order.deinit(self.alloc);
         self.line_buf.deinit(self.alloc);
         if (self.stream_error) |msg| self.alloc.free(msg);
+        if (self.refusal) |msg| self.alloc.free(msg);
         self.raw_head.deinit(self.alloc);
     }
 
@@ -141,6 +144,8 @@ pub const StreamParser = struct {
         self.stream_failed = false;
         if (self.stream_error) |msg| self.alloc.free(msg);
         self.stream_error = null;
+        if (self.refusal) |msg| self.alloc.free(msg);
+        self.refusal = null;
         self.raw_head.clearRetainingCapacity();
         self.usage = .{};
     }
@@ -191,7 +196,7 @@ pub const StreamParser = struct {
             .content_block_start => try self.handleBlockStart(data),
             .content_block_delta => try self.handleBlockDelta(data),
             .content_block_stop => self.handleBlockStop(),
-            .message_delta => self.handleMessageDelta(data),
+            .message_delta => try self.handleMessageDelta(data),
             .@"error" => self.handleError(data),
             else => {},
         }
@@ -288,10 +293,21 @@ pub const StreamParser = struct {
         self.current_block_index = null;
     }
 
-    fn handleMessageDelta(self: *StreamParser, data: []const u8) void {
+    fn handleMessageDelta(self: *StreamParser, data: []const u8) !void {
         // {"type":"message_delta","delta":{"stop_reason":"end_turn",...}}
         if (findJsonString(data, "stop_reason")) |sr| {
             self.stop_reason = protocol.StopReason.fromString(sr);
+            if (self.stop_reason == .refusal) {
+                // "stop_details":{"category":"cyber","explanation":"..."}, each may be null
+                const category = findJsonString(data, "category");
+                const why = findJsonString(data, "explanation");
+                if (self.refusal) |old| self.alloc.free(old);
+                self.refusal = null;
+                self.refusal = try std.fmt.allocPrint(self.alloc, "Claude declined this request{s}{s}{s}{s}{s}", .{
+                    if (category != null) " (" else "", category orelse "", if (category != null) ")" else "",
+                    if (why != null) ": " else ".",     why orelse "",
+                });
+            }
         }
         // Cumulative: the last one is the call's total.
         if (findJsonUint(data, "output_tokens")) |n| {
@@ -340,6 +356,7 @@ pub const StreamParser = struct {
     pub fn toResponse(self: *StreamParser) !protocol.Response {
         var resp = protocol.Response.init(self.alloc);
         resp.stop_reason = self.stop_reason;
+        if (self.refusal) |msg| resp.refusal = try self.alloc.dupe(u8, msg);
         resp.usage = self.usage;
 
         for (self.order.items) |slot| switch (slot.kind) {
@@ -609,6 +626,23 @@ test "usage: a stream without usage events leaves reported false" {
     var resp = try parser.toResponse();
     defer resp.deinit();
     try std.testing.expect(!resp.usage.reported);
+}
+
+test "refusal: the category and explanation are kept; both can be null; reset clears them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = StreamParser.init(arena.allocator(), null);
+    try parser.feed("event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"bio\",\"explanation\":\"Not \\\"allowed\\\".\"}},\"usage\":{\"output_tokens\":2}}\n\n");
+    const named = try parser.toResponse();
+    try std.testing.expectEqual(protocol.StopReason.refusal, named.stop_reason);
+    try std.testing.expectEqualStrings("Claude declined this request (bio): Not \"allowed\".", named.refusal);
+
+    parser.reset();
+    try std.testing.expectEqualStrings("", (try parser.toResponse()).refusal);
+    try parser.feed("event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":null,\"explanation\":null}}}\n\n");
+    try std.testing.expectEqualStrings("Claude declined this request.", (try parser.toResponse()).refusal);
 }
 
 test "http error body: kept even when it ends in a newline" {

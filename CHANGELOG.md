@@ -8,12 +8,47 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`scripts/set-key.ps1`** (Windows) asks for an Anthropic API key without
+  showing it, checks it with Anthropic, saves it to `~/.wintermolt/.env`, and
+  offers to remove an old `ANTHROPIC_API_KEY` variable that would win over it.
+
+### Fixed
+
+- **`/think off` works on `claude-sonnet-5-5`**, the default. It thinks unless
+  told `between_tools`, which is now sent.
+- **A request Claude declines says so**, with Anthropic's category and reason,
+  in place of an empty reply or "Unknown stop reason". The declined message
+  leaves the conversation, so the next one is not declined with it.
+
+## [0.8.0] — 2026-12-06
+
+### Added
+
+- **`/status`, `/usage` and `/context`** in the terminal, the web page and
+  chat. `/status` (also `/stats`) shows the backend, model and this session's
+  tokens; `/usage [session|today|week|all]` the tokens and cost per model;
+  `/context` how full the model's context was at the last call. Every model
+  call is one row in the history database. Claude is priced at Anthropic's
+  list prices, local models are free, and other APIs show as unpriced.
+- **`/think off|low|medium|high|xhigh|max|default`** sets how hard the model
+  thinks, on Claude, OpenAI-compatible backends and Ollama.
+- **Claude prompt caching.** The tools, a long system prompt and the history
+  are cached, so a long conversation no longer pays full input price for its
+  past on every call. The tool list now only grows within a conversation.
 - **`WINTERMOLT_OLLAMA_THINK`** turns thinking off (`0`) or on (`1`) for an
   Ollama model that can think, such as qwen3 or gemma4. Unset, Ollama
   decides, and it thinks with any model that can. Off is faster, and it stops
   qwen3:0.6b ending a reply with `/think`, the switch it was trained on. `0`
   is harmless with any model; `1` with one that cannot think fails with
   Ollama's `does not support thinking`.
+
+### Fixed
+
+- **`/model claude` works again.** Its default, `claude-sonnet-4-20250514`,
+  was retired on 2026-06-15 and answered 404. The default is now
+  `claude-sonnet-5-5`.
+- Only a 400 that says the prompt is too long trims the history. Any other
+  400 goes to the fallback chain.
 
 ## [0.7.0] — 2026-11-07
 
