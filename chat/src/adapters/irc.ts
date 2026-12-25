@@ -16,7 +16,7 @@ export function createAdapter(): ChatAdapter {
   // 'privmsg' only. irc-framework also emits 'message' for every PRIVMSG (and
   // for NOTICEs, which a bot must never answer), so listening to both handed
   // each line to the agent twice -- the second time as a DM from its sender.
-  client.on('privmsg', (event: any) => {
+  client.on('privmsg', (event) => {
     const me: string = client.user?.nick ?? nick;
     if (event.nick === me) return;
     const direct = event.target.toLowerCase() === me.toLowerCase();

@@ -68,7 +68,7 @@ export function createAdapter(): ChatAdapter {
           event_id: threadId,
         };
       }
-      await client.sendEvent(to, 'm.room.message', content);
+      await client.sendEvent(to, sdk.EventType.RoomMessage, content);
     },
   };
 }

@@ -17,7 +17,7 @@
     "matrix-js-sdk": "^38.2.0",
     "irc-framework": "^4.13.0",
     "tmi.js": "^1.8.5",
-    "mattermost-client": "^4.3.0",
+    "ws": "8.23.4",
     "zulip-js": "^2.0.0",
     "@xmpp/client": "^0.13.0",
     "line-bot-sdk-nodejs": "npm:@line/bot-sdk@^9.0.0",
@@ -27,6 +27,9 @@
   "devDependencies": {
     "typescript": "^5.6.0",
     "tsx": "^4.19.0",
-    "@types/node": "^22.0.0"
+    "@types/node": "^22.0.0",
+    "@types/tmi.js": "^1.8.6",
+    "@types/ws": "^8.18.2",
+    "@types/xmpp__client": "^0.13.0"
   }
 }

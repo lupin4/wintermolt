@@ -1,6 +1,5 @@
 // Slack adapter — uses @slack/bolt
-import pkg from '@slack/bolt';
-const { App } = pkg;
+import { App } from '@slack/bolt';
 import { sendToAgent } from '../ipc.js';
 import type { ChatAdapter } from '../types.js';
 
